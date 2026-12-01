@@ -349,6 +349,22 @@ function compareOrder(planned: OrderImport, actual: Order, diagnostics: Diagnost
       differs(field, `Planned ${planned[field]}, found ${actual[field] ?? 'none'}.`);
     }
   }
+  const wantShipping = planned.shippingInfo;
+  if (wantShipping !== undefined) {
+    const haveShipping = actual.shippingInfo;
+    if (haveShipping === undefined) {
+      differs('the shipping', `Planned '${wantShipping.shippingMethodName}' at ${wantShipping.price.centAmount}, found none.`);
+    } else if (
+      haveShipping.shippingMethodName !== wantShipping.shippingMethodName ||
+      haveShipping.price.centAmount !== wantShipping.price.centAmount
+    ) {
+      differs(
+        'the shipping',
+        `Planned '${wantShipping.shippingMethodName}' at ${wantShipping.price.centAmount}, found ` +
+          `'${haveShipping.shippingMethodName}' at ${haveShipping.price.centAmount}.`,
+      );
+    }
+  }
 }
 
 /**

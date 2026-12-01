@@ -1474,6 +1474,16 @@ function checkOrders(plan: MigrationPlan, config: PipelineConfig, diagnostics: D
       amounts.push(['taxedPrice.totalNet', order.taxedPrice.totalNet], ['taxedPrice.totalGross', order.taxedPrice.totalGross]);
       for (const portion of order.taxedPrice.taxPortions) amounts.push(['a tax portion', portion.amount]);
     }
+    const shippingInfo = order.shippingInfo;
+    if (shippingInfo) {
+      amounts.push(['shippingInfo.price', shippingInfo.price], ['shippingInfo.shippingRate.price', shippingInfo.shippingRate.price]);
+      if (shippingInfo.shippingMethod !== undefined) {
+        fail('order-shipping-method-referenced', `${id} references shipping method '${shippingInfo.shippingMethod.key}', which the plan does not create. The order would wait unresolved and expire; name the method with shippingMethodName instead.`);
+      }
+      if ((shippingInfo.deliveries ?? []).length > 0) {
+        fail('order-deliveries-set', `${id} carries deliveries. A delivery item names its line item by a platform-generated id that an import cannot set, so the platform would refuse them.`);
+      }
+    }
     for (const [what, m] of amounts) {
       if (m.currencyCode !== currency) {
         fail('order-currency-mixed', `${id}: ${what} is in ${m.currencyCode}, the total in ${currency}. An order has one currency.`);

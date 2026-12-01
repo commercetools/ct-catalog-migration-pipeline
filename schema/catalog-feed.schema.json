@@ -1383,6 +1383,30 @@
         "billingAddress": {
           "$ref": "#/$defs/orderAddress"
         },
+        "shipping": {
+          "type": "object",
+          "required": [
+            "methodName",
+            "price"
+          ],
+          "additionalProperties": false,
+          "description": "What the order was charged for shipping, as it was charged. The method is named, never referenced: a reference to a shipping method the project does not hold leaves the whole order unresolved until it expires. Deliveries, parcels and tracking are not carried, because the import cannot name a line item by id.",
+          "properties": {
+            "methodName": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Printed on the order, for example \"Standard delivery\"."
+            },
+            "price": {
+              "$ref": "#/$defs/decimalAmount",
+              "description": "What the customer was charged for shipping, in the order's currency. Use 0 for free shipping."
+            },
+            "taxRate": {
+              "$ref": "#/$defs/orderTaxRate",
+              "description": "The rate that applied to the shipping charge, when the source records one."
+            }
+          }
+        },
         "lineItems": {
           "type": "array",
           "minItems": 1,
