@@ -40,7 +40,8 @@ import type {
 } from '@commercetools/importapi-sdk';
 
 import type { PipelineConfig } from '../model/config.js';
-import { importStages, type LoadStage, type MigrationPlan } from '../model/plan.js';
+import { importStages, type LoadStage } from '../model/plan.js';
+import { planReader, type PlanSource } from '../model/plan-io.js';
 
 /** Hard limit: resources per Import Request. */
 export const MAX_RESOURCES_PER_REQUEST = 20;
@@ -241,46 +242,50 @@ function bodyFor(stage: ImportStage, resources: unknown[]): ImportRequestBody {
   }
 }
 
-export function planBatches(plan: MigrationPlan, config: PipelineConfig): LoadBatches {
+/**
+ * The requests that load a plan.
+ *
+ * The plan is read through a reader, a record at a time. The result is still
+ * the whole catalog as request bodies in one list, because `LoadBatches` holds
+ * every body, so this stage is the next ceiling once the plan itself streams.
+ */
+export function planBatches(source: PlanSource, config: PipelineConfig): LoadBatches {
+  const plan = planReader(source);
   const perRequest = Math.min(config.load.batchSize, MAX_RESOURCES_PER_REQUEST);
   const perContainer = Math.min(
     config.load.maxOperationsPerContainer,
     MAX_OPERATIONS_PER_CONTAINER,
   );
 
+  const entries = <T>(items: Iterable<T>, key: (item: T) => string) =>
+    Array.from(items, (resource) => ({ key: key(resource), resource: resource as unknown }));
+
   const resourcesByStage: Record<ImportStage, { key: string; resource: unknown }[]> = {
-    'product-type': plan.productTypes.map((r) => ({ key: r.key, resource: r })),
-    category: plan.categories.map((r) => ({ key: r.key, resource: r })),
-    'product-draft': plan.products.map((r) => ({ key: r.key, resource: r })),
+    'product-type': entries(plan.productTypes(), (r) => r.key),
+    category: entries(plan.categories(), (r) => r.key),
+    'product-draft': entries(plan.products(), (r) => r.key),
     // Empty under Classic, where variants travel inside the product draft.
-    variant: (plan.variants ?? []).map((r) => ({ key: r.key, resource: r })),
+    variant: entries(plan.variants(), (r) => r.key),
     // Empty under embedded pricing. A stage with no resources is skipped
     // rather than creating an unused container.
-    'standalone-price': (plan.standalonePrices ?? []).map((r) => ({
-      key: r.key,
-      resource: r,
-    })),
+    'standalone-price': entries(plan.standalonePrices(), (r) => r.key),
     // One resource per selection, each carrying its whole assignment list —
     // the Import API replaces omitted fields, so splitting a selection across
     // resources would drop every assignment but the last batch's.
-    'product-selection': (plan.productSelections ?? []).map((r) => ({
-      key: r.key,
-      resource: r,
-    })),
-    // Empty for a catalog-only migration, which is the normal case. Optional
-    // on the plan so a plan written before inventory existed still loads.
-    inventory: (plan.inventory ?? []).map((r) => ({ key: r.key, resource: r })),
+    'product-selection': entries(plan.productSelections(), (r) => r.key),
+    // Empty for a catalog-only migration, which is the normal case.
+    inventory: entries(plan.inventory(), (r) => r.key),
     // Empty unless the config opts in to customers.
-    customer: (plan.customers ?? []).map((r) => ({ key: r.key, resource: r })),
+    customer: entries(plan.customers(), (r) => r.key),
     // Orders have no key; the order number is their identity, verbatim.
-    order: (plan.orders ?? []).map((r) => ({ key: r.orderNumber, resource: r })),
+    order: entries(plan.orders(), (r) => r.orderNumber),
   };
 
   const containers: ContainerPlan[] = [];
   const batches: Batch[] = [];
   const warnings: string[] = [];
 
-  for (const stage of importStages(plan.loadOrder)) {
+  for (const stage of importStages(plan.meta().loadOrder)) {
     const resources = resourcesByStage[stage as ImportStage];
     if (resources.length === 0) continue;
 

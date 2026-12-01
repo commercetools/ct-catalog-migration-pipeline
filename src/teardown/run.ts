@@ -36,7 +36,7 @@
 import type { Clients } from '../client/factory.js';
 import type { PipelineConfig } from '../model/config.js';
 import type { Diagnostic } from '../contract/validate.js';
-import type { MigrationPlan } from '../model/plan.js';
+import { planReader, setOf, type PlanReader, type PlanSource } from '../model/plan-io.js';
 import { planBatches } from '../load/batches.js';
 import { chunk, fetchSnapshot, KEYS_PER_QUERY } from '../verify/snapshot.js';
 import type { ProjectSnapshot } from '../verify/reconcile.js';
@@ -216,21 +216,22 @@ export function keyPrefix(config: PipelineConfig): string {
  * on the prefix being on everything it touches.
  */
 export function keysOutsidePrefix(
-  plan: MigrationPlan,
+  source: PlanSource,
   prefix: string,
 ): { kind: TeardownKind; key: string }[] {
+  const plan = planReader(source);
   const bad: { kind: TeardownKind; key: string }[] = [];
-  const check = (kind: TeardownKind, keys: string[]) => {
-    for (const key of keys) if (!key.startsWith(prefix)) bad.push({ kind, key });
+  const check = (kind: TeardownKind, items: Iterable<{ key: string }>) => {
+    for (const { key } of items) if (!key.startsWith(prefix)) bad.push({ kind, key });
   };
-  check('customers', (plan.customers ?? []).map((x) => x.key));
-  check('standalonePrices', plan.standalonePrices.map((x) => x.key));
-  check('inventory', (plan.inventory ?? []).map((x) => x.key));
-  check('variants', plan.variants.map((x) => x.key));
-  check('products', plan.products.map((x) => x.key));
-  check('productSelections', (plan.productSelections ?? []).map((x) => x.key));
-  check('categories', plan.categories.map((x) => x.key));
-  check('productTypes', plan.productTypes.map((x) => x.key));
+  check('customers', plan.customers());
+  check('standalonePrices', plan.standalonePrices());
+  check('inventory', plan.inventory());
+  check('variants', plan.variants());
+  check('products', plan.products());
+  check('productSelections', plan.productSelections());
+  check('categories', plan.categories());
+  check('productTypes', plan.productTypes());
   return bad;
 }
 
@@ -242,12 +243,12 @@ export function keysOutsidePrefix(
  * never deleted.
  */
 function matchingOrders(
-  plan: MigrationPlan,
+  plan: PlanReader,
   snapshot: ProjectSnapshot,
 ): { matching: string[]; heldBack: { orderNumber: string; reason: string }[] } {
   const matching: string[] = [];
   const heldBack: { orderNumber: string; reason: string }[] = [];
-  for (const planned of plan.orders ?? []) {
+  for (const planned of plan.orders()) {
     const actual = snapshot.orders?.get(planned.orderNumber);
     if (!actual) continue;
     const sameTotal =
@@ -268,14 +269,14 @@ function matchingOrders(
 }
 
 /** A planned category's planned parent, if it has one: the parent key of a root is not in the plan. */
-function plannedParents(plan: MigrationPlan): Map<string, string | undefined> {
-  const keys = new Set(plan.categories.map((c) => c.key));
-  return new Map(
-    plan.categories.map((c) => {
-      const parent = (c.parent as { key?: string } | undefined)?.key;
-      return [c.key, parent !== undefined && keys.has(parent) ? parent : undefined];
-    }),
-  );
+function plannedParents(plan: PlanReader): Map<string, string | undefined> {
+  const keys = setOf(plan.categories(), (c) => c.key);
+  const parents = new Map<string, string | undefined>();
+  for (const c of plan.categories()) {
+    const parent = (c.parent as { key?: string } | undefined)?.key;
+    parents.set(c.key, parent !== undefined && keys.has(parent) ? parent : undefined);
+  }
+  return parents;
 }
 
 /**
@@ -288,7 +289,7 @@ function plannedParents(plan: MigrationPlan): Map<string, string | undefined> {
  * is performed"). So a tree is deleted one category at a time, and trees run
  * side by side.
  */
-function categoryTrees(plan: MigrationPlan): string[][] {
+function categoryTrees(plan: PlanReader): string[][] {
   const parentOf = plannedParents(plan);
   const rootAndDepth = (key: string): { root: string; depth: number } => {
     let depth = 0;
@@ -302,7 +303,7 @@ function categoryTrees(plan: MigrationPlan): string[][] {
     return { root: at, depth };
   };
   const trees = new Map<string, { key: string; depth: number }[]>();
-  for (const c of plan.categories) {
+  for (const c of plan.categories()) {
     const { root, depth } = rootAndDepth(c.key);
     trees.set(root, [...(trees.get(root) ?? []), { key: c.key, depth }]);
   }
@@ -320,11 +321,11 @@ function categoryTrees(plan: MigrationPlan): string[][] {
  */
 async function foreignCategoryChildren(
   clients: Clients,
-  plan: MigrationPlan,
+  plan: PlanReader,
   snapshot: ProjectSnapshot,
   presentKeys: string[],
 ): Promise<Map<string, string[]>> {
-  const planned = new Set(plan.categories.map((c) => c.key));
+  const planned = setOf(plan.categories(), (c) => c.key);
   const keyById = new Map<string, string>();
   for (const key of presentKeys) {
     const id = snapshot.categories.get(key)?.id;
@@ -356,7 +357,7 @@ async function foreignCategoryChildren(
  * sweep up the same foreign categories.
  */
 function categoriesHeldBack(
-  plan: MigrationPlan,
+  plan: PlanReader,
   foreign: Map<string, string[]>,
   presentKeys: string[],
 ): { category: string; below: string[] }[] {
@@ -553,17 +554,23 @@ async function readAllStores(clients: Clients) {
   return out;
 }
 
-function presentKeys(plan: MigrationPlan, snapshot: ProjectSnapshot): Record<Exclude<TeardownKind, 'containers'>, string[]> {
+function presentKeys(plan: PlanReader, snapshot: ProjectSnapshot): Record<Exclude<TeardownKind, 'containers'>, string[]> {
+  // The planned keys the project holds, in plan order.
+  const held = (items: Iterable<{ key: string }>, has: (key: string) => boolean): string[] => {
+    const keys: string[] = [];
+    for (const { key } of items) if (has(key)) keys.push(key);
+    return keys;
+  };
   return {
     orders: matchingOrders(plan, snapshot).matching,
-    customers: (plan.customers ?? []).map((x) => x.key).filter((k) => snapshot.customers?.has(k) ?? false),
-    standalonePrices: plan.standalonePrices.map((x) => x.key).filter((k) => snapshot.standalonePrices.has(k)),
-    inventory: (plan.inventory ?? []).map((x) => x.key).filter((k) => snapshot.inventory.has(k)),
-    variants: plan.variants.map((x) => x.key).filter((k) => snapshot.variants.has(k)),
-    products: plan.products.map((x) => x.key).filter((k) => snapshot.products.has(k)),
-    productSelections: (plan.productSelections ?? []).map((x) => x.key).filter((k) => snapshot.productSelections.has(k)),
-    categories: plan.categories.map((x) => x.key).filter((k) => snapshot.categories.has(k)),
-    productTypes: plan.productTypes.map((x) => x.key).filter((k) => snapshot.productTypes.has(k)),
+    customers: held(plan.customers(), (k) => snapshot.customers?.has(k) ?? false),
+    standalonePrices: held(plan.standalonePrices(), (k) => snapshot.standalonePrices.has(k)),
+    inventory: held(plan.inventory(), (k) => snapshot.inventory.has(k)),
+    variants: held(plan.variants(), (k) => snapshot.variants.has(k)),
+    products: held(plan.products(), (k) => snapshot.products.has(k)),
+    productSelections: held(plan.productSelections(), (k) => snapshot.productSelections.has(k)),
+    categories: held(plan.categories(), (k) => snapshot.categories.has(k)),
+    productTypes: held(plan.productTypes(), (k) => snapshot.productTypes.has(k)),
   };
 }
 
@@ -584,10 +591,12 @@ function versionOf(kind: Exclude<TeardownKind, 'containers'>, snapshot: ProjectS
 
 export async function runTeardown(
   clients: Clients,
-  plan: MigrationPlan,
+  source: PlanSource,
   config: PipelineConfig,
   options: TeardownOptions,
 ): Promise<TeardownResult> {
+  const plan = planReader(source);
+  const meta = plan.meta();
   const prefix = keyPrefix(config);
   const diagnostics: Diagnostic[] = [];
   const progress = options.progress ?? noProgress;
@@ -629,10 +638,10 @@ export async function runTeardown(
       customerGroups: { createdByLoad: [], present: [], deleted: [] },
     },
     untouched: {
-      channels: plan.prerequisites.channels.map((c) => c.key),
-      customerGroups: plan.prerequisites.customerGroups.map((c) => c.key),
-      taxCategories: (plan.prerequisites.taxCategories ?? []).map((t) => t.key),
-      stores: plan.prerequisites.stores.map((s) => s.key),
+      channels: meta.prerequisites.channels.map((c) => c.key),
+      customerGroups: meta.prerequisites.customerGroups.map((c) => c.key),
+      taxCategories: (meta.prerequisites.taxCategories ?? []).map((t) => t.key),
+      stores: meta.prerequisites.stores.map((s) => s.key),
     },
     diagnostics,
   };
@@ -654,15 +663,15 @@ export async function runTeardown(
 
   const containerKeys = planBatches(plan, config).containers.map((c) => c.key);
   result.planned = {
-    orders: (plan.orders ?? []).length,
-    customers: (plan.customers ?? []).length,
-    standalonePrices: plan.standalonePrices.length,
-    inventory: (plan.inventory ?? []).length,
-    variants: plan.variants.length,
-    products: plan.products.length,
-    productSelections: (plan.productSelections ?? []).length,
-    categories: plan.categories.length,
-    productTypes: plan.productTypes.length,
+    orders: meta.counts.orders,
+    customers: meta.counts.customers,
+    standalonePrices: meta.counts.standalonePrices,
+    inventory: meta.counts.inventory,
+    variants: meta.counts.variants,
+    products: meta.counts.products,
+    productSelections: meta.counts.productSelections,
+    categories: meta.counts.categories,
+    productTypes: meta.counts.productTypes,
     containers: containerKeys.length,
   };
 
@@ -711,7 +720,7 @@ export async function runTeardown(
     const id = snapshot.productSelections.get(key)?.id;
     if (id) selectionIds.set(id, key);
   }
-  const plannedStoreKeys = new Set(plan.prerequisites.stores.map((s) => s.key));
+  const plannedStoreKeys = new Set(meta.prerequisites.stores.map((s) => s.key));
   const storeActions: { store: string; version: number; selections: string[] }[] = [];
   const blockedBy = new Map<string, string[]>();
   if (selectionIds.size > 0) {
@@ -765,7 +774,7 @@ export async function runTeardown(
 
   // The tax categories a load created: read in a dry run too, so it can say
   // they are there and how to remove them.
-  const plannedTax = new Set((plan.prerequisites.taxCategories ?? []).map((t) => t.key));
+  const plannedTax = new Set((meta.prerequisites.taxCategories ?? []).map((t) => t.key));
   result.taxCategories.createdByLoad = [...new Set(options.createdTaxCategories ?? [])].filter((k) =>
     plannedTax.has(k),
   );
@@ -782,9 +791,9 @@ export async function runTeardown(
 
   // The same for the stores, channels and customer groups a load created.
   const plannedKeys: Record<PrerequisiteKind, Set<string>> = {
-    stores: new Set(plan.prerequisites.stores.map((x) => x.key)),
-    channels: new Set(plan.prerequisites.channels.map((x) => x.key)),
-    customerGroups: new Set(plan.prerequisites.customerGroups.map((x) => x.key)),
+    stores: new Set(meta.prerequisites.stores.map((x) => x.key)),
+    channels: new Set(meta.prerequisites.channels.map((x) => x.key)),
+    customerGroups: new Set(meta.prerequisites.customerGroups.map((x) => x.key)),
   };
   const prerequisiteRemovers = {
     stores: prerequisiteRemover(clients, 'stores'),

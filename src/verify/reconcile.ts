@@ -61,6 +61,7 @@ import type {
   StandalonePriceImport,
 } from '../model/plan.js';
 import { attributeDefinitionsOf, indexVariants, pricesOf } from '../model/plan.js';
+import { planReader, type PlanSource } from '../model/plan-io.js';
 import type { Diagnostic } from '../contract/validate.js';
 
 /**
@@ -133,10 +134,12 @@ export interface VerifyResult {
 }
 
 export function reconcile(
-  plan: MigrationPlan,
+  source: PlanSource,
   snapshot: ProjectSnapshot,
   config: PipelineConfig,
 ): VerifyResult {
+  const plan = planReader(source);
+  const meta = plan.meta();
   const diagnostics: Diagnostic[] = [];
   const found = {
     productTypes: 0,
@@ -154,22 +157,22 @@ export function reconcile(
   // comparison reads them through the index rather than off the product.
   const variantsByProduct = indexVariants(plan);
   const checked = {
-    productTypes: plan.productTypes.length,
-    categories: plan.categories.length,
-    products: plan.products.length,
+    productTypes: meta.counts.productTypes,
+    categories: meta.counts.categories,
+    products: meta.counts.products,
     variants: 0,
     prices: 0,
-    productSelections: (plan.productSelections ?? []).length,
-    inventory: (plan.inventory ?? []).length,
-    stores: (plan.prerequisites?.stores ?? []).length,
-    taxCategories: (plan.prerequisites?.taxCategories ?? []).length,
-    customers: (plan.customers ?? []).length,
-    orders: (plan.orders ?? []).length,
+    productSelections: meta.counts.productSelections,
+    inventory: meta.counts.inventory,
+    stores: meta.prerequisites.stores.length,
+    taxCategories: (meta.prerequisites.taxCategories ?? []).length,
+    customers: meta.counts.customers,
+    orders: meta.counts.orders,
   };
 
   // First, because a missing tax category explains every product that is
   // missing behind it: a draft whose taxCategory did not resolve never lands.
-  for (const planned of plan.prerequisites?.taxCategories ?? []) {
+  for (const planned of meta.prerequisites.taxCategories ?? []) {
     const actual = snapshot.taxCategories?.get(planned.key);
     if (!actual) {
       diagnostics.push({
@@ -186,7 +189,7 @@ export function reconcile(
     compareTaxCategory(planned, actual, diagnostics);
   }
 
-  for (const planned of plan.productTypes) {
+  for (const planned of plan.productTypes()) {
     const actual = snapshot.productTypes.get(planned.key);
     if (!actual) {
       diagnostics.push(missing('productType', planned.key));
@@ -196,7 +199,7 @@ export function reconcile(
     compareProductType(planned, actual, diagnostics);
   }
 
-  for (const planned of plan.categories) {
+  for (const planned of plan.categories()) {
     const actual = snapshot.categories.get(planned.key);
     if (!actual) {
       diagnostics.push(missing('category', planned.key));
@@ -206,7 +209,7 @@ export function reconcile(
     compareCategory(planned, actual, snapshot, diagnostics);
   }
 
-  for (const planned of plan.products) {
+  for (const planned of plan.products()) {
     const actual = snapshot.products.get(planned.key);
     if (!actual) {
       diagnostics.push(missing('product', planned.key));
@@ -219,8 +222,8 @@ export function reconcile(
     compareProduct(planned, actual, variants, snapshot, config, diagnostics);
   }
 
-  checked.prices += plan.standalonePrices.length;
-  for (const planned of plan.standalonePrices) {
+  checked.prices += meta.counts.standalonePrices;
+  for (const planned of plan.standalonePrices()) {
     const actual = snapshot.standalonePrices.get(planned.key);
     if (!actual) {
       // The exact shape of today's live failure: the product landed, the price
@@ -240,7 +243,7 @@ export function reconcile(
     compareStandalonePrice(planned, actual, diagnostics);
   }
 
-  for (const planned of plan.productSelections ?? []) {
+  for (const planned of plan.productSelections()) {
     const actual = snapshot.productSelections.get(planned.key);
     if (!actual) {
       diagnostics.push(missing('productSelection', planned.key));
@@ -250,7 +253,7 @@ export function reconcile(
     compareProductSelection(planned, actual, diagnostics);
   }
 
-  for (const planned of plan.inventory ?? []) {
+  for (const planned of plan.inventory()) {
     const actual = snapshot.inventory.get(planned.key);
     if (!actual) {
       diagnostics.push({
@@ -268,7 +271,7 @@ export function reconcile(
     compareInventoryEntry(planned, actual, diagnostics);
   }
 
-  for (const planned of plan.prerequisites?.stores ?? []) {
+  for (const planned of meta.prerequisites.stores) {
     const actual = snapshot.stores.get(planned.key);
     if (!actual) {
       diagnostics.push(missing('store', planned.key));
@@ -280,7 +283,7 @@ export function reconcile(
 
   // After the stores, because a Store-specific customer's operation resolves
   // only once its store exists: a missing store explains a missing customer.
-  for (const planned of plan.customers ?? []) {
+  for (const planned of plan.customers()) {
     const actual = snapshot.customers?.get(planned.key);
     if (!actual) {
       diagnostics.push({
@@ -299,7 +302,7 @@ export function reconcile(
 
   // Last: an order references customers and products, so their absence
   // explains a missing order.
-  for (const planned of plan.orders ?? []) {
+  for (const planned of plan.orders()) {
     const actual = snapshot.orders?.get(planned.orderNumber);
     if (!actual) {
       diagnostics.push({

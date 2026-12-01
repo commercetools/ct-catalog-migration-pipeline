@@ -17,7 +17,8 @@
 import type { Project, TaxCategory } from '@commercetools/platform-sdk';
 
 import type { PipelineConfig } from '../model/config.js';
-import type { MigrationPlan, PlannedTaxCategory, PlannedTaxRate } from '../model/plan.js';
+import type { PlannedTaxCategory, PlannedTaxRate } from '../model/plan.js';
+import { planReader, setOf, type PlanReader, type PlanSource } from '../model/plan-io.js';
 import type { ProjectUpdateAction } from '@commercetools/platform-sdk';
 
 import type { Diagnostic } from '../contract/validate.js';
@@ -73,9 +74,10 @@ export function effectiveCatalogModel(project: Project): CatalogModel {
 export async function preflight(
   clients: Clients,
   config: PipelineConfig,
-  plan: MigrationPlan | undefined,
+  source: PlanSource | undefined,
   options: { apply?: boolean; switchCatalogModel?: boolean; progress?: Progress } = {},
 ): Promise<PreflightResult> {
+  const plan = source === undefined ? undefined : planReader(source);
   const diagnostics: Diagnostic[] = [];
   const pending = { languages: [] as string[], currencies: [] as string[] };
   const activity = (options.progress ?? noProgress).activity('preflight');
@@ -688,7 +690,7 @@ async function switchCatalogModel(
  */
 function requirements(
   config: PipelineConfig,
-  plan: MigrationPlan | undefined,
+  plan: PlanReader | undefined,
 ): { locales: string[]; currencies: string[]; countries: string[] } {
   const locales = new Set(config.market.requiredLocales);
   const currencies = new Set(config.market.requiredCurrencies);
@@ -700,7 +702,7 @@ function requirements(
     for (const locale of Object.keys(localized ?? {})) locales.add(locale);
   };
 
-  for (const productType of plan.productTypes) {
+  for (const productType of plan.productTypes()) {
     for (const attribute of attributeDefinitionsOf(productType)) {
       addLocales(attribute.label);
       if (attribute.type.name === 'lenum') {
@@ -709,7 +711,7 @@ function requirements(
     }
   }
 
-  for (const category of plan.categories) {
+  for (const category of plan.categories()) {
     addLocales(category.name);
     addLocales(category.slug);
     addLocales(category.description);
@@ -719,7 +721,7 @@ function requirements(
   // separate collection, and a localized attribute value on one of them still
   // needs its locale accepted by the project.
   const variantsByProduct = indexVariants(plan);
-  for (const product of plan.products) {
+  for (const product of plan.products()) {
     addLocales(product.name);
     addLocales(product.slug);
     addLocales(product.description);
@@ -739,7 +741,7 @@ function requirements(
   // standalone plan: the check was there and correct, and it was being handed
   // an empty set. A live load then rejected eight of fifteen prices for a
   // country the project does not list, after preflight had passed.
-  for (const price of plan.standalonePrices ?? []) {
+  for (const price of plan.standalonePrices()) {
     currencies.add(price.value.currencyCode);
     if (price.country) countries.add(price.country);
   }
@@ -786,12 +788,13 @@ function isLocalized(value: unknown): value is Record<string, string> {
  */
 async function checkPrerequisites(
   clients: Clients,
-  plan: MigrationPlan | undefined,
+  plan: PlanReader | undefined,
   diagnostics: Diagnostic[],
 ): Promise<void> {
-  const channels = plan?.prerequisites?.channels ?? [];
-  const groups = plan?.prerequisites?.customerGroups ?? [];
-  const taxCategories = plan?.prerequisites?.taxCategories ?? [];
+  const prerequisites = plan?.meta().prerequisites;
+  const channels = prerequisites?.channels ?? [];
+  const groups = prerequisites?.customerGroups ?? [];
+  const taxCategories = prerequisites?.taxCategories ?? [];
 
   if (plan === undefined) {
     diagnostics.push({
@@ -1116,7 +1119,7 @@ type ExistingProductTypes = Awaited<ReturnType<typeof readAllProductTypes>>;
 async function checkProjectProductTypes(
   clients: Clients,
   config: PipelineConfig,
-  plan: MigrationPlan | undefined,
+  plan: PlanReader | undefined,
   diagnostics: Diagnostic[],
 ): Promise<void> {
   if (plan === undefined) {
@@ -1167,14 +1170,13 @@ async function checkProjectProductTypes(
 function checkProductTypeKeys(
   existing: ExistingProductTypes,
   config: PipelineConfig,
-  plan: MigrationPlan,
+  plan: PlanReader,
   diagnostics: Diagnostic[],
 ): void {
   const present = new Set(existing.map((pt) => pt.key).filter((k): k is string => !!k));
   const prefix = `${config.keys.prefix}-`;
 
-  const stale = plan.productTypes
-    .map((pt) => pt.key)
+  const stale = Array.from(plan.productTypes(), (pt) => pt.key)
     .filter((key) => key.startsWith(prefix) && !present.has(key))
     .map((key) => ({ planned: key, unprefixed: key.slice(prefix.length) }))
     .filter((pair) => present.has(pair.unprefixed));
@@ -1200,14 +1202,14 @@ function checkProductTypeKeys(
 
 function checkAttributeTypes(
   existing: ExistingProductTypes,
-  plan: MigrationPlan,
+  plan: PlanReader,
   diagnostics: Diagnostic[],
 ): void {
   // First definition wins. A plan that disagrees with *itself* is already an
   // error out of `derive` (`type-mismatch-across-product-types`), so there is
   // no need to report the same pair twice from here.
   const planned = new Map<string, { type: string; searchable: boolean; owner: string }>();
-  for (const pt of plan.productTypes) {
+  for (const pt of plan.productTypes()) {
     for (const attr of attributeDefinitionsOf(pt)) {
       if (planned.has(attr.name)) continue;
       planned.set(attr.name, {
@@ -1219,7 +1221,7 @@ function checkAttributeTypes(
   }
   if (planned.size === 0) return;
 
-  const planKeys = new Set(plan.productTypes.map((pt) => pt.key));
+  const planKeys = setOf(plan.productTypes(), (pt) => pt.key);
 
   for (const pt of existing) {
     for (const attr of pt.attributes ?? []) {
@@ -1283,16 +1285,16 @@ function checkAttributeTypes(
 async function checkStoresAndSelections(
   clients: Clients,
   project: Project | undefined,
-  plan: MigrationPlan | undefined,
+  plan: PlanReader | undefined,
   diagnostics: Diagnostic[],
 ): Promise<void> {
   if (plan === undefined) return; // already reported by the plan-less warnings
 
-  const wantedStores = plan.prerequisites?.stores ?? [];
-  const wantedSelections = plan.productSelections ?? [];
-  if (wantedStores.length === 0 && wantedSelections.length === 0) return;
+  const wantedStores = plan.meta().prerequisites.stores;
+  const selectionCount = plan.meta().counts.productSelections;
+  if (wantedStores.length === 0 && selectionCount === 0) return;
 
-  if (wantedSelections.length > 0) {
+  if (selectionCount > 0) {
     let existing: Map<string, { mode?: string }>;
     try {
       const res = await clients.platform
@@ -1318,7 +1320,7 @@ async function checkStoresAndSelections(
       existing = new Map();
     }
 
-    for (const selection of wantedSelections) {
+    for (const selection of plan.productSelections()) {
       const found = existing.get(selection.key);
       if (!found) {
         diagnostics.push({

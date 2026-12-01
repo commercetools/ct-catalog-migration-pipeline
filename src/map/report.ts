@@ -16,6 +16,7 @@ import {
   type PriceDraftImport,
   type StandalonePriceImport,
 } from '../model/plan.js';
+import { KEY_MAP_KINDS, planReader, setOf, type PlanSource } from '../model/plan-io.js';
 import { fromTypedMoney } from './money.js';
 import { stringifyArtefact } from '../model/artefact.js';
 
@@ -26,63 +27,70 @@ export interface PlanArtefacts {
   payloadsPath?: string;
 }
 
+/**
+ * Writes `plan.json`, `key-map.json` and `decisions.json`.
+ *
+ * The plan is read through a reader, but `plan.json` is still one JSON
+ * document, so it is assembled whole here: this is the write that caps a plan
+ * at the longest string V8 holds, and the one a streaming writer replaces.
+ */
 export function writePlan(
   outDir: string,
-  plan: MigrationPlan,
+  source: PlanSource,
   includePayloads: boolean,
 ): PlanArtefacts {
   makePrivateDir(outDir);
+  const plan = planReader(source);
+  const meta = plan.meta();
 
   const planPath = join(outDir, 'plan.json');
-  const variantCount = plan.products.reduce(
-    (n, product) =>
-      n + (product.masterVariant ? 1 : 0) + (product.variants?.length ?? 0),
-    plan.variants?.length ?? 0,
-  );
   writePrivateFile(
     planPath,
     stringifyArtefact(
       {
-        loadOrder: plan.loadOrder,
-        productTypes: plan.productTypes,
-        categories: plan.categories,
-        products: plan.products,
-        variants: plan.variants,
-        standalonePrices: plan.standalonePrices,
-        productSelections: plan.productSelections,
-        inventory: plan.inventory,
+        loadOrder: meta.loadOrder,
+        productTypes: [...plan.productTypes()],
+        categories: [...plan.categories()],
+        products: [...plan.products()],
+        variants: [...plan.variants()],
+        standalonePrices: [...plan.standalonePrices()],
+        productSelections: [...plan.productSelections()],
+        inventory: [...plan.inventory()],
         // Only when present: personal data, and absent from a catalog-only plan.
-        ...((plan.customers ?? []).length > 0 ? { customers: plan.customers } : {}),
-        ...((plan.orders ?? []).length > 0 ? { orders: plan.orders } : {}),
-        prerequisites: plan.prerequisites,
+        ...(meta.counts.customers > 0 ? { customers: [...plan.customers()] } : {}),
+        ...(meta.counts.orders > 0 ? { orders: [...plan.orders()] } : {}),
+        prerequisites: meta.prerequisites,
         // Last, so a human skimming the file sees the catalog first — but
         // written unconditionally, because a plan with no provenance is one the
         // gate cannot vouch for.
-        provenance: plan.provenance,
+        provenance: meta.provenance,
       },
       {
         artefact: 'plan.json',
         counts: {
-          'variant(s)': variantCount,
-          'category(ies)': plan.categories.length,
-          'product(s)': plan.products.length,
-          'standalone price(s)': plan.standalonePrices?.length ?? 0,
-          'product selection(s)': plan.productSelections?.length ?? 0,
-          'inventory entry(ies)': plan.inventory?.length ?? 0,
-          'customer(s)': plan.customers?.length ?? 0,
-          'order(s)': plan.orders?.length ?? 0,
-          'tax category(ies)': plan.prerequisites?.taxCategories?.length ?? 0,
-          'product type(s)': plan.productTypes.length,
+          'variant(s)': meta.embeddedVariants + meta.counts.variants,
+          'category(ies)': meta.counts.categories,
+          'product(s)': meta.counts.products,
+          'standalone price(s)': meta.counts.standalonePrices,
+          'product selection(s)': meta.counts.productSelections,
+          'inventory entry(ies)': meta.counts.inventory,
+          'customer(s)': meta.counts.customers,
+          'order(s)': meta.counts.orders,
+          'tax category(ies)': meta.prerequisites.taxCategories?.length ?? 0,
+          'product type(s)': meta.counts.productTypes,
         },
       },
     ),
   );
 
   const keyMapPath = join(outDir, 'key-map.json');
-  writePrivateFile(keyMapPath, JSON.stringify(plan.keyMap, null, 2) + '\n');
+  const keyMap = Object.fromEntries(
+    KEY_MAP_KINDS.map((kind) => [kind, Object.fromEntries(plan.keyMap(kind))]),
+  );
+  writePrivateFile(keyMapPath, JSON.stringify(keyMap, null, 2) + '\n');
 
   const decisionsPath = join(outDir, 'decisions.json');
-  writePrivateFile(decisionsPath, JSON.stringify(plan.decisions, null, 2) + '\n');
+  writePrivateFile(decisionsPath, JSON.stringify([...plan.decisions()], null, 2) + '\n');
 
   if (!includePayloads) return { planPath, keyMapPath, decisionsPath };
 
@@ -106,7 +114,8 @@ export function writePlan(
  *
  * Exported for the tests.
  */
-export function renderPayloads(plan: MigrationPlan): string {
+export function renderPayloads(source: PlanSource): string {
+  const plan = planReader(source);
   const lines: string[] = ['# Sample payloads', ''];
   lines.push(
     'One product per variant-count shape, as it will be sent. Check the money values ' +
@@ -114,10 +123,10 @@ export function renderPayloads(plan: MigrationPlan): string {
       'most like success.',
   );
   lines.push('');
-  const standalone = plan.standalonePrices ?? [];
+  const standaloneCount = plan.meta().counts.standalonePrices;
   lines.push(
-    standalone.length > 0
-      ? `Prices are Standalone Prices (${standalone.length} in the plan), each a ` +
+    standaloneCount > 0
+      ? `Prices are Standalone Prices (${standaloneCount} in the plan), each a ` +
           'separate `StandalonePriceImport` keyed by SKU and loaded after the products.'
       : 'Prices are embedded in the variant drafts.',
   );
@@ -126,8 +135,8 @@ export function renderPayloads(plan: MigrationPlan): string {
   // Through the index so a Modular plan, whose products carry no variants at
   // all, still groups by variant count rather than collapsing to one shape.
   const variantsByProduct = indexVariants(plan);
-  const byShape = new Map<number, (typeof plan.products)[number]>();
-  for (const product of plan.products) {
+  const byShape = new Map<number, MigrationPlan['products'][number]>();
+  for (const product of plan.products()) {
     const count = (variantsByProduct.get(product.key) ?? []).length;
     if (!byShape.has(count)) byShape.set(count, product);
   }
@@ -135,13 +144,13 @@ export function renderPayloads(plan: MigrationPlan): string {
   // Indexed once: per-product filtering would be quadratic on exactly the
   // catalogs that are large enough to need standalone pricing.
   const standaloneBySku = new Map<string, StandalonePriceImport[]>();
-  for (const price of standalone) {
+  for (const price of plan.standalonePrices()) {
     const group = standaloneBySku.get(price.sku) ?? [];
     group.push(price);
     standaloneBySku.set(price.sku, group);
   }
 
-  const detached = new Set((plan.variants ?? []).map((v) => v.key));
+  const detached = setOf(plan.variants(), (v) => v.key);
 
   for (const count of [...byShape.keys()].sort((a, b) => a - b)) {
     const product = byShape.get(count)!;
