@@ -1,5 +1,17 @@
 # ct-catalog-migration-pipeline
 
+## 0.5.0
+
+### Minor Changes
+
+- [#33](https://github.com/commercetools/ct-catalog-migration-pipeline/pull/33) [`ec9bab0`](https://github.com/commercetools/ct-catalog-migration-pipeline/commit/ec9bab07c495b358ad1d16c1d7140f5978ed6d1e) Thanks [@kafis](https://github.com/kafis)! - An order in the feed can carry a `shipping` block: the method name, what was charged and, when the source records one, the tax rate. `plan` turns it into the order's `shippingInfo`, with the method named and never referenced, because a reference to a shipping method the project does not hold leaves the whole order unresolved until it expires, and a method an order references cannot be deleted afterwards. `validate` now compares the total with the lines plus the shipping charge, so `order-total-differs-from-lines` stays for orders that differ for another reason, such as a discount or a fee. `audit` checks the shipping amounts for currency and sign, and refuses a plan that references a shipping method or carries deliveries. `verify` compares the shipping method name and charge with the loaded order. Deliveries, parcels, tracking and returns are still not loaded: they name their line items by a platform-generated id that an import cannot set, and the plan records that as a lossy decision.
+
+### Patch Changes
+
+- [#33](https://github.com/commercetools/ct-catalog-migration-pipeline/pull/33) [`ec9bab0`](https://github.com/commercetools/ct-catalog-migration-pipeline/commit/ec9bab07c495b358ad1d16c1d7140f5978ed6d1e) Thanks [@kafis](https://github.com/kafis)! - The stages after `plan` read the plan through a `PlanReader` that walks one collection at a time, instead of taking the whole plan as one in-memory value: `audit`, `preflight`, `load`, `verify`, `teardown`, the batch planner and the `plan` summary. A `MigrationPlan` is still accepted anywhere and is wrapped on entry, so nothing a user runs changes, and no artefact differs by a byte. This is the first two of four steps that lift the ceiling of about 125k variants for an attribute-heavy catalog: the plan is still written to and read from one `plan.json`, and the load's request list is still held whole, so the ceiling stays until the storage behind the reader is replaced. The reader's collections are synchronous iterables, a deliberate difference from an async interface: reading a local file in chunks keeps memory bounded without making every stage and every caller asynchronous.
+
+- [#33](https://github.com/commercetools/ct-catalog-migration-pipeline/pull/33) [`ec9bab0`](https://github.com/commercetools/ct-catalog-migration-pipeline/commit/ec9bab07c495b358ad1d16c1d7140f5978ed6d1e) Thanks [@kafis](https://github.com/kafis)! - `teardown` dry run with `--include-created-tax-categories` or `--include-created-prerequisites` no longer lists a key it would delete under "Left alone on purpose". The list was filtered by what had been deleted, which is nothing on a dry run, so the same tax category, store, channel or customer group appeared as "would be deleted" and as "left alone". It is now filtered by what the delete would take, so the dry run and the run that follows it print the same list. `--execute` output is unchanged.
+
 ## 0.4.3
 
 ### Patch Changes

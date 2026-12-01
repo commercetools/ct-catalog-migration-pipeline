@@ -1,5 +1,0 @@
----
-"ct-catalog-migration-pipeline": minor
----
-
-An order in the feed can carry a `shipping` block: the method name, what was charged and, when the source records one, the tax rate. `plan` turns it into the order's `shippingInfo`, with the method named and never referenced, because a reference to a shipping method the project does not hold leaves the whole order unresolved until it expires, and a method an order references cannot be deleted afterwards. `validate` now compares the total with the lines plus the shipping charge, so `order-total-differs-from-lines` stays for orders that differ for another reason, such as a discount or a fee. `audit` checks the shipping amounts for currency and sign, and refuses a plan that references a shipping method or carries deliveries. `verify` compares the shipping method name and charge with the loaded order. Deliveries, parcels, tracking and returns are still not loaded: they name their line items by a platform-generated id that an import cannot set, and the plan records that as a lossy decision.
