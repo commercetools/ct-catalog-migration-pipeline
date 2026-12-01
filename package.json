@@ -1,6 +1,6 @@
 {
   "name": "ct-catalog-migration-pipeline",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "description": "Source-agnostic pipeline that loads a canonical catalog feed into a commercetools project.",
   "type": "module",
   "private": true,
