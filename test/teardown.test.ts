@@ -1040,3 +1040,75 @@ test('teardown: the prerequisite flag alone leaves the tax category, which has i
   });
   assert.ok(world.kind('taxCategories').has('standard'));
 });
+
+// ---------------------------------------------------------------------------
+// The dry run and "left alone on purpose"
+// ---------------------------------------------------------------------------
+
+/** The "Left alone on purpose" block of a rendering, or '' when there is none. */
+function leftAlone(text: string): string {
+  const at = text.indexOf('Left alone on purpose');
+  return at === -1 ? '' : text.slice(at).split('\n\n')[0];
+}
+
+test('teardown: a dry run that would delete a created tax category does not also list it as left alone', async () => {
+  const { config, plan, world } = withTaxCategory(PREFIX);
+  const r = await runTeardown(world.clients(), plan, config, {
+    execute: false,
+    createdTaxCategories: ['standard'],
+    removeCreatedTaxCategories: true,
+  });
+  const text = renderTeardown(r);
+  assert.match(text, /would be deleted: standard/);
+  assert.doesNotMatch(leftAlone(text), /tax categories: standard/);
+});
+
+test('teardown: a dry run without the flag still lists the created tax category as left alone', async () => {
+  const { config, plan, world } = withTaxCategory(PREFIX);
+  const r = await runTeardown(world.clients(), plan, config, {
+    execute: false,
+    createdTaxCategories: ['standard'],
+  });
+  const text = renderTeardown(r);
+  assert.match(text, /still in the project: standard.*Left alone; add --include-created-tax-categories/s);
+  assert.match(leftAlone(text), /tax categories: standard/);
+});
+
+test('teardown: a dry run that would delete the created prerequisites does not also list them as left alone', async () => {
+  const { config, plan, world } = withCreatedPrerequisites(PREFIX);
+  const r = await runTeardown(world.clients(), plan, config, {
+    execute: false,
+    createdPrerequisites: CREATED,
+    removeCreatedPrerequisites: true,
+  });
+  const text = renderTeardown(r);
+  assert.match(text, /Stores this plan's load created, would be deleted: northwind-uk/);
+  assert.match(text, /Channels this plan's load created, would be deleted: retail-uk/);
+  assert.match(text, /Customer groups this plan's load created, would be deleted: trade/);
+  const left = leftAlone(text);
+  assert.doesNotMatch(left, /stores: northwind-uk/);
+  assert.doesNotMatch(left, /channels: retail-uk/);
+  assert.doesNotMatch(left, /customer groups: trade/);
+});
+
+test('teardown: a dry run still lists as left alone what the ledger does not name', async () => {
+  const { config, plan, world } = withCreatedPrerequisites(PREFIX);
+  const r = await runTeardown(world.clients(), plan, config, {
+    execute: false,
+    createdPrerequisites: { stores: ['northwind-uk'], customerGroups: ['trade'] },
+    removeCreatedPrerequisites: true,
+  });
+  const left = leftAlone(renderTeardown(r));
+  assert.match(left, /channels: retail-uk/, 'held before the load: the project\'s');
+  assert.doesNotMatch(left, /customer groups: trade/);
+  assert.doesNotMatch(left, /stores: northwind-uk/);
+});
+
+test('teardown: the left-alone block is the same on a dry run as on the run that follows it', async () => {
+  const dry = withCreatedPrerequisites(PREFIX);
+  const wet = withCreatedPrerequisites(PREFIX);
+  const options = { createdPrerequisites: CREATED, removeCreatedPrerequisites: true };
+  const planned = renderTeardown(await runTeardown(dry.world.clients(), dry.plan, dry.config, { ...options, execute: false }));
+  const done = renderTeardown(await runTeardown(wet.world.clients(), wet.plan, wet.config, { ...options, execute: true }));
+  assert.equal(leftAlone(planned), leftAlone(done));
+});

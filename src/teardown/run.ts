@@ -1105,8 +1105,14 @@ export function renderTeardown(result: TeardownResult): string {
     }
   }
   const u = result.untouched;
-  const taxLeft = u.taxCategories.filter((k) => !t.deleted.includes(k));
-  const leftOf = (kind: PrerequisiteKind, keys: string[]) => keys.filter((k) => !created[kind].deleted.includes(k));
+  // What goes: what was deleted, or on a dry run what the delete would take. A dry
+  // run deletes nothing, so filtering by `deleted` alone listed a key as "would be
+  // deleted" above and as "left alone" here.
+  const going = (removing: boolean, row: { present: string[]; deleted: string[] }): string[] =>
+    result.executed ? row.deleted : removing ? row.present : [];
+  const taxLeft = u.taxCategories.filter((k) => !going(t.removing, t).includes(k));
+  const leftOf = (kind: PrerequisiteKind, keys: string[]) =>
+    keys.filter((k) => !going(created.removing, created[kind]).includes(k));
   const channelsLeft = leftOf('channels', u.channels);
   const groupsLeft = leftOf('customerGroups', u.customerGroups);
   const storesLeft = leftOf('stores', u.stores);
