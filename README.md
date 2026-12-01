@@ -219,7 +219,7 @@ with a `_type`:
 | `attributeDefinition` | declared attribute types — the alternative is inference, which needs review |
 | `product`, `variant` | the catalog itself, with prices and assets |
 | `inventoryEntry` | stock per `(sku, supplyChannel)`; a record of its own, so stock can be regenerated without rebuilding the catalog |
-| `order` | opt-in (`entities.orders`); a snapshot: totals as given, never recomputed; order number **verbatim**, so outside `keys.prefix`; a SKU the feed does not declare becomes a custom line item; never sets `store` or `inventoryMode`; no payments |
+| `order` | opt-in (`entities.orders`); a snapshot: totals as given, never recomputed; order number **verbatim**, so outside `keys.prefix`; a SKU the feed does not declare becomes a custom line item; an optional `shipping` block (method name, charge, tax rate) becomes `shippingInfo`, with the method named and never referenced; never sets `store` or `inventoryMode`; no payments, deliveries, parcels or returns |
 | `customer` | opt-in (`entities.customers`); keyed on a source code, never the email; imported with `authenticationMode: ExternalAuth` and **no password field**, because no source hash can be imported; addresses named by code, Store-specific when `stores` is set |
 
 `fixtures/` doubles as documentation: each directory is a runnable example of
@@ -255,9 +255,10 @@ into a feed and a report. The same caveats apply, and its
 - **Claim zero information loss.** Every approximation is recorded as a
   decision, and `out/MODEL-REVIEW.md` is meant to be read before loading.
 - **Sync after cutover.** This is a one-time migration tool.
-- **Migrate carts, payments or promotions,** or an order's shipping info,
-  deliveries and returns. Catalog, its stock and, when the config opts in,
-  customers and the core of each order. Stock is a one-time load to open on, not a sync:
+- **Migrate carts, payments or promotions,** or an order's deliveries, parcels,
+  tracking and returns: they name their line items by a platform-generated id
+  that an import cannot set. Catalog, its stock and, when the config opts in,
+  customers and each order with its shipping charge. Stock is a one-time load to open on, not a sync:
   whatever owns inventory afterwards will move these numbers within the hour.
 - **Migrate a password.** No source hash can be imported, so customers arrive
   under ExternalAuth, and how they sign in afterwards is the implementation's

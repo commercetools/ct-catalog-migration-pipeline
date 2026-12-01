@@ -580,6 +580,23 @@ export interface FeedOrderLine {
 }
 
 /**
+ * What an order was charged for shipping, as it was charged.
+ *
+ * The method is **named, not referenced**: a reference to a shipping method the
+ * project does not hold leaves the whole order unresolved until it expires, and
+ * a method an order references cannot be deleted afterwards. The name is what an
+ * order history prints.
+ */
+export interface FeedOrderShipping {
+  /** Printed on the order, e.g. "Standard delivery". */
+  methodName: string;
+  /** What the customer was charged for shipping; `0` for free shipping. */
+  price: DecimalAmount;
+  /** The rate that applied to the shipping charge, when the source records one. */
+  taxRate?: FeedOrderTaxRate;
+}
+
+/**
  * A historical order — personal data, and **opt-in** like customers
  * (`entities.orders`).
  *
@@ -592,7 +609,9 @@ export interface FeedOrderLine {
  * Deliberately absent: `store`, which silently drops prices, languages and
  * stock outside the store's configuration on import; `inventoryMode`, because
  * any mode decrements stock for orders long since fulfilled; payments, which
- * are never migrated.
+ * are never migrated; and deliveries, parcels and returns, which name their
+ * line items by a platform-generated id that the import cannot set, so they
+ * cannot be written into a plan.
  */
 export interface FeedOrder {
   _type: 'order';
@@ -615,6 +634,8 @@ export interface FeedOrder {
   paymentState?: 'BalanceDue' | 'Failed' | 'Pending' | 'CreditOwed' | 'Paid';
   shippingAddress?: Omit<FeedCustomerAddress, 'code'>;
   billingAddress?: Omit<FeedCustomerAddress, 'code'>;
+  /** Absent when the source holds no shipping charge for the order. */
+  shipping?: FeedOrderShipping;
   lineItems: FeedOrderLine[];
 }
 

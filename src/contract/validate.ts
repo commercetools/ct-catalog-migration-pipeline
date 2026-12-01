@@ -1334,10 +1334,11 @@ function checkOrdersInScope(
  * computing it. So the checks that would be the API's anywhere else are made
  * here, before the plan exists.
  *
- * A difference between the total and the sum of the lines is a warning, once,
- * with a count: shipping, discounts and fees are not lines in the core record,
- * so most real orders differ. It is reported so nobody reads it as a defect
- * later, and so a total that is off for another reason has a place to show.
+ * A difference between the total and the sum of the lines plus the shipping
+ * charge is a warning, once, with a count: discounts and fees are not carried
+ * in the core record, so some real orders differ. It is reported so nobody
+ * reads it as a defect later, and so a total that is off for another reason
+ * has a place to show.
  */
 function checkOrders(feed: CatalogFeed, config: PipelineConfig, diagnostics: Diagnostic[]): void {
   if (feed.orders.size === 0) return;
@@ -1391,6 +1392,11 @@ function checkOrders(feed: CatalogFeed, config: PipelineConfig, diagnostics: Dia
     for (const [i, line] of order.lineItems.entries()) {
       const price = minor(line.price, `line ${i + 1} (${line.sku}) price`);
       if (price !== undefined) lines += price * line.quantity;
+    }
+    // The total is lines plus shipping, so a charged shipping is not a reason to warn.
+    if (order.shipping) {
+      const shipping = minor(order.shipping.price, 'shipping.price');
+      if (shipping !== undefined) lines += shipping;
     }
     if (order.taxedPrice) {
       minor(order.taxedPrice.totalNet, 'taxedPrice.totalNet');
@@ -1453,9 +1459,10 @@ function checkOrders(feed: CatalogFeed, config: PipelineConfig, diagnostics: Dia
       code: 'order-total-differs-from-lines',
       message:
         `${differing.length} of ${feed.orders.size} order(s) have a totalPrice that is not the ` +
-        `sum of their lines (first: '${differing[0]}'). Expected where shipping, discounts or ` +
-        'fees were charged, which the core order record does not carry as lines; the total is ' +
-        'imported as given either way. Check a few against the source before accepting it.',
+        `sum of their lines plus their shipping charge (first: '${differing[0]}'). Expected ` +
+        'where a discount or a fee was charged, or shipping the feed does not carry in ' +
+        '`shipping`; the total is imported as given either way. Check a few against the ' +
+        'source before accepting it.',
       ...at(differing[0]),
     });
   }

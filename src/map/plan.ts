@@ -474,6 +474,7 @@ function buildOrders(
   const out: OrderImport[] = [];
   let customLines = 0;
   let guest = 0;
+  let withShipping = 0;
   const unknownSkus = new Set<string>();
 
   for (const order of feed.orders.values()) {
@@ -486,6 +487,7 @@ function buildOrders(
     customLines += built.customLines.length;
     for (const sku of built.customLines) unknownSkus.add(sku);
     if (order.customer === undefined) guest++;
+    if (order.shipping !== undefined) withShipping++;
   }
 
   decisions.push({
@@ -500,6 +502,22 @@ function buildOrders(
       'listening for it receives. plan.json and load-requests.json now hold personal data.',
     review: true,
   });
+  if (out.length > 0) {
+    decisions.push({
+      subject: 'orders:shipping',
+      outcome:
+        `${withShipping} of ${out.length} order(s) carry a shipping charge, with the method named ` +
+        'and not referenced; no deliveries, parcels, tracking or returns are loaded',
+      rationale:
+        'The charge and the method name are what an order history prints, and they make the ' +
+        'order total add up. The method is not referenced because a shipping method the project ' +
+        'does not hold would leave the whole order unresolved until it expires, and a method an ' +
+        'order references cannot be deleted. Deliveries, parcels and returns name their line ' +
+        'items by a platform-generated id, which the import cannot set, so they are not carried: ' +
+        'an imported order shows no tracking and no return, whatever the source held.',
+      lossy: true,
+    });
+  }
   if (customLines > 0) {
     decisions.push({
       subject: 'orders:custom-line-items',
@@ -588,6 +606,17 @@ function orderImport(order: FeedOrder, feed: CatalogFeed, config: PipelineConfig
     ...(order.paymentState !== undefined ? { paymentState: order.paymentState } : {}),
     ...(order.shippingAddress !== undefined ? { shippingAddress: { ...order.shippingAddress } } : {}),
     ...(order.billingAddress !== undefined ? { billingAddress: { ...order.billingAddress } } : {}),
+    ...(order.shipping !== undefined
+      ? {
+          shippingInfo: {
+            shippingMethodName: order.shipping.methodName,
+            price: money(order.shipping.price),
+            // Required by the API. The charge as sold is the only rate known here.
+            shippingRate: { price: money(order.shipping.price) },
+            ...(order.shipping.taxRate !== undefined ? { taxRate: { ...order.shipping.taxRate } } : {}),
+          },
+        }
+      : {}),
     ...(order.taxedPrice !== undefined
       ? {
           taxedPrice: {

@@ -28,7 +28,7 @@ import type {
 } from '@commercetools/platform-sdk';
 
 import type { Clients } from '../client/factory.js';
-import type { MigrationPlan } from '../model/plan.js';
+import { planReader, type PlanSource } from '../model/plan-io.js';
 import type { Diagnostic } from '../contract/validate.js';
 import type { ProjectSnapshot } from './reconcile.js';
 import { noProgress, type Progress } from '../progress/progress.js';
@@ -122,9 +122,11 @@ export interface SnapshotResult {
 
 export async function fetchSnapshot(
   clients: Clients,
-  plan: MigrationPlan,
+  source: PlanSource,
   progress: Progress = noProgress,
 ): Promise<SnapshotResult> {
+  const plan = planReader(source);
+  const meta = plan.meta();
   const diagnostics: Diagnostic[] = [];
   const unreadable: string[] = [];
   const track: ReadTracker = { kind: 'the project', done: 0, total: 0, poll: () => progress.poll() };
@@ -136,7 +138,7 @@ export async function fetchSnapshot(
 
   const productTypes = await fetchByKey<ProductType>(
     'product type(s)',
-    plan.productTypes.map((p) => p.key),
+    Array.from(plan.productTypes(), (p) => p.key),
     async (where) =>
       (await clients.platform.productTypes().get({ queryArgs: { where, limit: KEYS_PER_QUERY } }).execute())
         .body.results,
@@ -148,7 +150,7 @@ export async function fetchSnapshot(
 
   const categories = await fetchByKey<Category>(
     'category(ies)',
-    plan.categories.map((c) => c.key),
+    Array.from(plan.categories(), (c) => c.key),
     async (where) =>
       (await clients.platform.categories().get({ queryArgs: { where, limit: KEYS_PER_QUERY } }).execute())
         .body.results,
@@ -160,7 +162,7 @@ export async function fetchSnapshot(
 
   const products = await fetchByKey<Product>(
     'product(s)',
-    plan.products.map((p) => p.key),
+    Array.from(plan.products(), (p) => p.key),
     async (where) =>
       (await clients.platform.products().get({ queryArgs: { where, limit: KEYS_PER_QUERY } }).execute())
         .body.results,
@@ -176,7 +178,7 @@ export async function fetchSnapshot(
   // variant as missing.
   const variants = await fetchByKey<Variant>(
     'variant(s)',
-    plan.variants.map((v) => v.key),
+    Array.from(plan.variants(), (v) => v.key),
     async (where) =>
       (await clients.platform.variants().get({ queryArgs: { where, limit: KEYS_PER_QUERY } }).execute())
         .body.results,
@@ -188,7 +190,7 @@ export async function fetchSnapshot(
 
   const standalonePrices = await fetchByKey<StandalonePrice>(
     'standalone price(s)',
-    plan.standalonePrices.map((p) => p.key),
+    Array.from(plan.standalonePrices(), (p) => p.key),
     async (where) =>
       (
         await clients.platform
@@ -204,7 +206,7 @@ export async function fetchSnapshot(
 
   const productSelections = await fetchByKey<ProductSelection>(
     'product selection(s)',
-    (plan.productSelections ?? []).map((sel) => sel.key),
+    Array.from(plan.productSelections(), (sel) => sel.key),
     async (where) =>
       (
         await clients.platform
@@ -220,7 +222,7 @@ export async function fetchSnapshot(
 
   const inventory = await fetchByKey<InventoryEntry>(
     'inventory entry(ies)',
-    (plan.inventory ?? []).map((entry) => entry.key),
+    Array.from(plan.inventory(), (entry) => entry.key),
     async (where) =>
       (
         await clients.platform
@@ -236,10 +238,9 @@ export async function fetchSnapshot(
 
   // Personal data: read only when the plan has customers, so a catalog-only
   // verify asks for no customer scope. Needs view_customers.
-  const plannedCustomers = plan.customers ?? [];
   const customers = await fetchByKey<Customer>(
     'customer(s)',
-    plannedCustomers.map((c) => c.key),
+    Array.from(plan.customers(), (c) => c.key),
     async (where) =>
       (await clients.platform.customers().get({ queryArgs: { where, limit: KEYS_PER_QUERY } }).execute())
         .body.results,
@@ -251,9 +252,9 @@ export async function fetchSnapshot(
 
   // A customer's group comes back as an id. Verbatim keys, from the
   // prerequisites; read only for the groups a planned customer names.
-  const groupKeys = [
-    ...new Set(plannedCustomers.flatMap((c) => (c.customerGroup ? [c.customerGroup.key] : []))),
-  ];
+  const groupKeySet = new Set<string>();
+  for (const c of plan.customers()) if (c.customerGroup) groupKeySet.add(c.customerGroup.key);
+  const groupKeys = [...groupKeySet];
   const customerGroups = await fetchByKey<CustomerGroup>(
     'customer group(s)',
     groupKeys,
@@ -270,7 +271,7 @@ export async function fetchSnapshot(
   // when the plan has orders. Needs view_orders.
   const orders = await fetchByKey<Order>(
     'order(s)',
-    (plan.orders ?? []).map((o) => o.orderNumber),
+    Array.from(plan.orders(), (o) => o.orderNumber),
     async (where) =>
       (
         await clients.platform
@@ -288,7 +289,7 @@ export async function fetchSnapshot(
   // the prerequisite list rather than from a prefixed plan collection.
   const stores = await fetchByKey<Store>(
     'store(s)',
-    (plan.prerequisites?.stores ?? []).map((st) => st.key),
+    meta.prerequisites.stores.map((st) => st.key),
     async (where) =>
       (await clients.platform.stores().get({ queryArgs: { where, limit: KEYS_PER_QUERY } }).execute())
         .body.results,
@@ -303,7 +304,7 @@ export async function fetchSnapshot(
   // what turns it into a key the plan can be compared against.
   const taxCategories = await fetchByKey<TaxCategory>(
     'tax category(ies)',
-    (plan.prerequisites?.taxCategories ?? []).map((t) => t.key),
+    (meta.prerequisites.taxCategories ?? []).map((t) => t.key),
     async (where) =>
       (await clients.platform.taxCategories().get({ queryArgs: { where, limit: KEYS_PER_QUERY } }).execute())
         .body.results,

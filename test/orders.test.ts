@@ -68,6 +68,14 @@ const ORDER = {
   ],
 };
 
+// Lines 2 × 10.00 + 4.95, plus 4.50 shipping.
+const SHIPPED = {
+  ...ORDER,
+  orderNumber: '100047',
+  totalPrice: '29.45',
+  shipping: { methodName: 'Standard delivery', price: '4.50', taxRate: VAT },
+};
+
 function config(entities: Record<string, boolean> = { customers: true, orders: true }): PipelineConfig {
   return { ...loadConfig(STORES_CONFIG).config, entities };
 }
@@ -140,6 +148,45 @@ test('orders: negative amounts, unconfigured currencies and too many decimals ar
   assert.ok(found.includes('order-amount-negative'));
   assert.ok(found.includes('order-currency-not-configured'));
   assert.ok(found.includes('order-amount-invalid'));
+});
+
+test('orders: a total that is lines plus shipping is not a difference; one that is not still is', () => {
+  const ok = validate([...CATALOG, CUSTOMER, SHIPPED]);
+  assert.deepEqual(ok.diagnostics.filter((d) => d.severity === 'error'), []);
+  assert.ok(!codes(ok.diagnostics).includes('order-total-differs-from-lines'));
+  // Shipping is declared, but the total leaves it out.
+  const off = validate([...CATALOG, CUSTOMER, SHIPPED, { ...SHIPPED, orderNumber: '100048', totalPrice: '24.95' }]);
+  const differ = off.diagnostics.filter((d) => d.code === 'order-total-differs-from-lines');
+  assert.equal(differ.length, 1);
+  assert.match(differ[0].message, /1 of 2 order/);
+  assert.match(differ[0].message, /plus their shipping charge/);
+});
+
+test('orders: free shipping is a charge of 0, and a bad shipping amount is an error', () => {
+  const free = validate([...CATALOG, CUSTOMER, { ...SHIPPED, totalPrice: '24.95', shipping: { methodName: 'Free', price: '0' } }]);
+  assert.deepEqual(free.diagnostics.filter((d) => d.severity === 'error'), []);
+  assert.ok(!codes(free.diagnostics).includes('order-total-differs-from-lines'));
+  const bad = validate([
+    ...CATALOG, CUSTOMER,
+    { ...SHIPPED, orderNumber: 'A', shipping: { methodName: 'Standard', price: '-4.50' } },
+    { ...SHIPPED, orderNumber: 'B', shipping: { methodName: 'Standard', price: '4.505' } },
+  ]);
+  assert.ok(codes(bad.diagnostics).includes('order-amount-negative'));
+  assert.ok(codes(bad.diagnostics).includes('order-amount-invalid'));
+  assert.ok(bad.diagnostics.some((d) => /shipping\.price/.test(d.message)));
+});
+
+test('orders: shipping needs a method name and a price, and cannot name a method or carry deliveries', () => {
+  const variants = [
+    { shipping: { price: '4.50' } },
+    { shipping: { methodName: 'Standard' } },
+    { shipping: { methodName: 'Standard', price: '4.50', shippingMethod: 'standard' } },
+    { shipping: { methodName: 'Standard', price: '4.50', deliveries: [] } },
+  ];
+  for (const extra of variants) {
+    const r = validate([...CATALOG, CUSTOMER, { ...SHIPPED, ...extra }]);
+    assert.ok(codes(r.diagnostics).includes('schema-violation'), JSON.stringify(extra));
+  }
 });
 
 test('orders: an undeclared customer or group is an error; no customer at all is a warning', () => {
@@ -237,6 +284,31 @@ test('plan: the custom lines are a lossy decision with a count; the order decisi
   assert.doesNotMatch(JSON.stringify(r.plan.decisions), /@example\.com/);
 });
 
+test('plan: shipping becomes shippingInfo with the method named, never referenced, and no deliveries', () => {
+  const r = plan([...CATALOG, CUSTOMER, SHIPPED, ORDER]);
+  const shipped = r.plan.orders!.find((o) => o.orderNumber === '100047')!;
+  const money = { type: 'centPrecision', currencyCode: 'GBP', centAmount: 450, fractionDigits: 2 };
+  assert.deepEqual(shipped.shippingInfo, {
+    shippingMethodName: 'Standard delivery',
+    price: money,
+    shippingRate: { price: money },
+    taxRate: VAT,
+  });
+  assert.ok(!('shippingMethod' in shipped.shippingInfo!) && !('deliveries' in shipped.shippingInfo!));
+  const plain = r.plan.orders!.find((o) => o.orderNumber === '100045')!;
+  assert.ok(!('shippingInfo' in plain));
+});
+
+test('plan: the shipping decision counts the orders and states that deliveries and returns are not loaded', () => {
+  const r = plan([...CATALOG, CUSTOMER, SHIPPED, ORDER]);
+  const d = r.plan.decisions.find((x) => x.subject === 'orders:shipping');
+  assert.ok(d?.lossy);
+  assert.match(d.outcome, /1 of 2 order\(s\) carry a shipping charge/);
+  assert.match(d.outcome, /no deliveries, parcels, tracking or returns are loaded/);
+  assert.match(d.rationale, /platform-generated id/);
+  assert.doesNotMatch(JSON.stringify(r.plan.decisions), /@example\.com/);
+});
+
 test('plan: orders load after customers and before stores, and survive plan.json', () => {
   const at = (s: string) => LOAD_ORDER.indexOf(s as (typeof LOAD_ORDER)[number]);
   assert.ok(at('order') > at('customer') && at('order') < at('store'));
@@ -301,6 +373,48 @@ test('audit: a plan with orders and the switch off is refused', () => {
   assert.ok(codes(auditOrder(() => {}, config({ customers: true })).diagnostics).includes('orders-not-in-scope'));
 });
 
+function auditShipped(mutate: (o: Writable<OrderImport>) => void) {
+  const r = plan([...CATALOG, CUSTOMER, SHIPPED]);
+  const orders = r.plan.orders!.map((o) => {
+    const copy = structuredClone(o) as Writable<OrderImport>;
+    mutate(copy);
+    return copy;
+  });
+  return auditPlan({ ...r.plan, orders }, r.config);
+}
+
+test('audit: an order with shipping passes', () => {
+  assert.deepEqual(codes(auditShipped(() => {}).diagnostics).filter((c) => c.startsWith('order')), []);
+});
+
+test('audit: shipping in another currency or below zero is refused', () => {
+  const found = codes(
+    auditShipped((o) => {
+      o.shippingInfo = {
+        ...o.shippingInfo!,
+        price: { ...o.shippingInfo!.price, currencyCode: 'EUR' },
+        shippingRate: { price: { ...o.shippingInfo!.shippingRate.price, centAmount: -1 } },
+      };
+    }).diagnostics,
+  );
+  assert.ok(found.includes('order-currency-mixed'));
+  assert.ok(found.includes('order-amount-negative'));
+});
+
+test('audit: a referenced shipping method or inline deliveries are refused', () => {
+  const method = auditShipped((o) => {
+    o.shippingInfo = { ...o.shippingInfo!, shippingMethod: { typeId: 'shipping-method', key: 'standard' } };
+  });
+  assert.ok(codes(method.diagnostics).includes('order-shipping-method-referenced'));
+  const deliveries = auditShipped((o) => {
+    o.shippingInfo = {
+      ...o.shippingInfo!,
+      deliveries: [{ id: 'd1', createdAt: '2024-03-02T10:00:00Z', items: [], parcels: [] }],
+    };
+  });
+  assert.ok(codes(deliveries.diagnostics).includes('order-deliveries-set'));
+});
+
 // ---------------------------------------------------------------------------
 // Verify and teardown
 // ---------------------------------------------------------------------------
@@ -357,6 +471,20 @@ test('verify: a different total, line count or state is a difference', () => {
   assert.match(messages, /the total/);
   assert.match(messages, /the lines/);
   assert.match(messages, /shipmentState/);
+});
+
+test('verify: shipping as planned reconciles; a missing, renamed or repriced one is a difference', () => {
+  const r = plan([...CATALOG, CUSTOMER, SHIPPED]);
+  const p = { ...r.plan, productTypes: [], categories: [], products: [], variants: [], standalonePrices: [], customers: [] };
+  const planned = r.plan.orders![0];
+  const run = (shippingInfo: unknown) =>
+    reconcile(p, { ...emptySnapshot(), orders: new Map([[planned.orderNumber, asLoaded(planned, { shippingInfo } as Partial<Order>)]]) }, r.config)
+      .diagnostics.map((d) => d.message).join('\n');
+
+  assert.equal(run({ shippingMethodName: 'Standard delivery', price: planned.shippingInfo!.price }), '');
+  assert.match(run(undefined), /the shipping differs from the plan.*found none/);
+  assert.match(run({ shippingMethodName: 'Express', price: planned.shippingInfo!.price }), /found 'Express' at 450/);
+  assert.match(run({ shippingMethodName: 'Standard delivery', price: { ...planned.shippingInfo!.price, centAmount: 1 } }), /at 1\./);
 });
 
 test('teardown: orders are outside the prefix check, and one that no longer matches is held back', async () => {

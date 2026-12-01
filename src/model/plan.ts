@@ -54,6 +54,8 @@ import type {
   VariantSelection,
 } from '@commercetools/importapi-sdk';
 
+import { planReader, type PlanSource } from './plan-io.js';
+
 export type {
   Asset,
   Attribute,
@@ -541,14 +543,15 @@ export interface PlannedVariant {
  * quadratic on a catalog whose whole reason for being Modular is having a lot
  * of variants.
  */
-export function indexVariants(plan: MigrationPlan): Map<string, PlannedVariant[]> {
+export function indexVariants(source: PlanSource): Map<string, PlannedVariant[]> {
+  const plan = planReader(source);
   const index = new Map<string, PlannedVariant[]>();
 
-  for (const product of plan.products) {
+  for (const product of plan.products()) {
     index.set(product.key, variantsOf(product) as PlannedVariant[]);
   }
 
-  for (const variant of plan.variants ?? []) {
+  for (const variant of plan.variants()) {
     const productKey = variant.product.key;
     const group = index.get(productKey) ?? [];
     group.push(variant as PlannedVariant);

@@ -37,6 +37,7 @@ import {
   type MigrationPlan,
   type PlannedTaxCategory,
 } from '../model/plan.js';
+import { filterOf, overlayPlan, planReader, type PlanReader, type PlanSource } from '../model/plan-io.js';
 import type { Diagnostic } from '../contract/validate.js';
 import { planBatches, summarise, type Batch, type LoadBatches } from './batches.js';
 import { formatDuration, noProgress, type Activity, type Progress } from '../progress/progress.js';
@@ -137,16 +138,18 @@ const DEFAULT_WAIT_TIMEOUT_MS = 10 * 60_000;
 
 export async function runLoad(
   clients: Clients,
-  plan: MigrationPlan,
+  source: PlanSource,
   config: PipelineConfig,
   options: LoadOptions = {},
 ): Promise<LoadResult> {
+  const plan = planReader(source);
+  const meta = plan.meta();
   const diagnostics: Diagnostic[] = [];
   const only = options.only;
-  // Every stage decision below reads `scoped.loadOrder`, so `--only` narrows the
-  // import stages and the platform stages with one filter.
-  let scoped: MigrationPlan = only
-    ? { ...plan, loadOrder: plan.loadOrder.filter((s) => only.includes(s)) }
+  // Every stage decision below reads `scoped.meta().loadOrder`, so `--only`
+  // narrows the import stages and the platform stages with one filter.
+  let scoped: PlanReader = only
+    ? overlayPlan(plan, { loadOrder: meta.loadOrder.filter((s) => only.includes(s)) })
     : plan;
   let batches = planBatches(scoped, config);
   const skippedOrders: string[] = [];
@@ -171,7 +174,7 @@ export async function runLoad(
   );
 
   if (only) {
-    const left = plan.loadOrder.filter((s) => !only.includes(s));
+    const left = meta.loadOrder.filter((s) => !only.includes(s));
     diagnostics.push({
       severity: 'warning',
       code: 'only-stages',
@@ -186,11 +189,11 @@ export async function runLoad(
   // waiting there is no moment at which the store stage is safe to run.
   // Refusing up front rather than half-loading: this is the last cheap place
   // to say so.
-  const storesNeedingSelections = (plan.prerequisites?.stores ?? []).filter(
+  const storesNeedingSelections = meta.prerequisites.stores.filter(
     (st) =>
       st.productSelections.length > 0 &&
-      scoped.loadOrder.includes('store') &&
-      scoped.loadOrder.includes('product-selection'),
+      scoped.meta().loadOrder.includes('store') &&
+      scoped.meta().loadOrder.includes('product-selection'),
   );
   // Only when executing: a dry run writes nothing, so there is no selection
   // that could fail to resolve and nothing to protect.
@@ -223,12 +226,13 @@ export async function runLoad(
   // updated. Read which ones it holds before any write, so a resend sends only
   // what is missing and an unreadable project stops an `--execute` while
   // nothing has been created yet.
-  const plannedOrders = scoped.loadOrder.includes('order') ? (plan.orders ?? []) : [];
-  if (plannedOrders.length > 0) {
-    const read = await readExistingOrderNumbers(
-      clients,
-      plannedOrders.map((o) => o.orderNumber),
-    );
+  // Only the numbers are held here, not the orders: the read asks the project
+  // about numbers, and what is sent is walked from the plan again below.
+  const plannedOrderNumbers = scoped.meta().loadOrder.includes('order')
+    ? Array.from(plan.orders(), (o) => o.orderNumber)
+    : [];
+  if (plannedOrderNumbers.length > 0) {
+    const read = await readExistingOrderNumbers(clients, plannedOrderNumbers);
     if (read.found === undefined) {
       diagnostics.push({
         severity: options.execute ? 'error' : 'warning',
@@ -253,14 +257,15 @@ export async function runLoad(
         });
       }
     } else if (read.found.size > 0) {
-      skippedOrders.push(...plannedOrders.map((o) => o.orderNumber).filter((n) => read.found!.has(n)));
-      scoped = { ...scoped, orders: plannedOrders.filter((o) => !read.found!.has(o.orderNumber)) };
+      const held = read.found;
+      skippedOrders.push(...plannedOrderNumbers.filter((n) => held.has(n)));
+      scoped = overlayPlan(scoped, { orders: () => filterOf(plan.orders(), (o) => !held.has(o.orderNumber)) });
       batches = planBatches(scoped, config);
       diagnostics.push({
         severity: 'warning',
         code: 'orders-already-in-project',
         message:
-          `${skippedOrders.length} of ${plannedOrders.length} order number(s) are already in the ` +
+          `${skippedOrders.length} of ${plannedOrderNumbers.length} order number(s) are already in the ` +
           'project and are not sent again (orders are create-only; a number the project holds ' +
           'is rejected). `verify` compares them with the plan.',
       });
@@ -281,8 +286,8 @@ export async function runLoad(
     // `load-requests.json` is documented as what the run will do. Reading
     // costs GETs; the `--wait` requirement does not apply, because a dry run
     // creates nothing that could point at a missing selection.
-    if (platformStages(scoped.loadOrder, 'after').includes('store')) {
-      const wantedStores = plan.prerequisites?.stores ?? [];
+    if (platformStages(scoped.meta().loadOrder, 'after').includes('store')) {
+      const wantedStores = meta.prerequisites.stores;
       if (wantedStores.length > 0) {
         prerequisites.push(await ensureStores(clients, wantedStores, options, diagnostics));
       }
@@ -354,9 +359,9 @@ export async function runLoad(
   let canary: CanaryOutcome | undefined;
   const waited = options.wait === true;
   const expected = new Map<string, ExpectedOperations>();
-  const stagesWithRequests = scoped.loadOrder.filter((s) => batches.batches.some((b) => b.stage === s));
+  const stagesWithRequests = scoped.meta().loadOrder.filter((s) => batches.batches.some((b) => b.stage === s));
 
-  for (const stage of scoped.loadOrder) {
+  for (const stage of scoped.meta().loadOrder) {
     const stageBatches = batches.batches.filter((b) => b.stage === stage);
     if (stageBatches.length === 0) continue;
     live = { stage, number: stagesWithRequests.indexOf(stage) + 1, of: stagesWithRequests.length };
@@ -456,8 +461,8 @@ export async function runLoad(
   // Last, and only now: every selection a store points at has either resolved
   // or been reported above.
   // Not after a stopped load: the stores belong to a load that completed.
-  if (canary?.proceeded !== false && platformStages(scoped.loadOrder, 'after').includes('store')) {
-    const wanted = plan.prerequisites?.stores ?? [];
+  if (canary?.proceeded !== false && platformStages(scoped.meta().loadOrder, 'after').includes('store')) {
+    const wanted = meta.prerequisites.stores;
     if (wanted.length > 0) {
       activity.status(() => 'creating the stores');
       prerequisites.push(await ensureStores(clients, wanted, options, diagnostics));
@@ -498,13 +503,13 @@ export async function runLoad(
  */
 async function runPrerequisites(
   clients: Clients,
-  plan: MigrationPlan,
+  plan: PlanReader,
   options: LoadOptions,
   diagnostics: Diagnostic[],
 ): Promise<PrerequisiteOutcome[]> {
-  const wanted = plan.prerequisites ?? { channels: [], customerGroups: [], stores: [] };
+  const { loadOrder, prerequisites: wanted } = plan.meta();
   const taxCategories = wanted.taxCategories ?? [];
-  const staged = new Set(platformStages(plan.loadOrder, 'before'));
+  const staged = new Set(platformStages(loadOrder, 'before'));
 
   const doChannels = staged.has('channel') && wanted.channels.length > 0;
   const doGroups = staged.has('customer-group') && wanted.customerGroups.length > 0;

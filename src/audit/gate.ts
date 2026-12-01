@@ -19,7 +19,6 @@ import type {
   AttributeDefinition,
   CategoryImport,
   AttributeType,
-  MigrationPlan,
   PriceDraftImport,
   PriceTier,
   ProductDraftImport,
@@ -45,6 +44,7 @@ import {
   variantSku,
   variantsOf,
 } from '../model/plan.js';
+import { planReader, setOf, type PlanReader, type PlanSource } from '../model/plan-io.js';
 import { noProgress, pollEvery, type Progress } from '../progress/progress.js';
 
 /** Embedded Prices per Variant. The variant caps are shared with `validate`. */
@@ -73,26 +73,28 @@ export interface AuditResult {
 }
 
 export function auditPlan(
-  plan: MigrationPlan,
+  source: PlanSource,
   config: PipelineConfig,
   progress: Progress = noProgress,
 ): AuditResult {
+  const plan = planReader(source);
+  const meta = plan.meta();
   const diagnostics: Diagnostic[] = [];
   const checked = {
-    productTypes: plan.productTypes.length,
-    categories: plan.categories.length,
-    products: plan.products.length,
+    productTypes: meta.counts.productTypes,
+    categories: meta.counts.categories,
+    products: meta.counts.products,
     variants: 0,
     prices: 0,
-    standalonePrices: plan.standalonePrices.length,
-    inventory: (plan.inventory ?? []).length,
-    customers: (plan.customers ?? []).length,
-    orders: (plan.orders ?? []).length,
+    standalonePrices: meta.counts.standalonePrices,
+    inventory: meta.counts.inventory,
+    customers: meta.counts.customers,
+    orders: meta.counts.orders,
     attributeValues: 0,
   };
 
-  const definitions = indexDefinitions(plan.productTypes);
-  const pricedSkus = new Set(plan.standalonePrices.map((p) => p.sku));
+  const definitions = indexDefinitions(plan.productTypes());
+  const pricedSkus = setOf(plan.standalonePrices(), (p) => p.sku);
   // Under Modular the variants are a separate collection, so every check that
   // walks "this product's variants" goes through the index rather than the
   // product. The checks themselves are identical in both models — the
@@ -102,16 +104,16 @@ export function auditPlan(
 
   checkKeysAndSlugs(plan, diagnostics);
   checkReferences(plan, diagnostics);
-  checkOrderHints(plan.categories, diagnostics);
+  checkOrderHints(plan.categories(), diagnostics);
 
   const activity = progress.activity('audit');
   const pulse = pollEvery(progress);
   let audited = 0;
   activity.status(
-    () => `checking products: ${audited.toLocaleString('en-US')}/${plan.products.length.toLocaleString('en-US')}`,
+    () => `checking products: ${audited.toLocaleString('en-US')}/${meta.counts.products.toLocaleString('en-US')}`,
   );
 
-  for (const product of plan.products) {
+  for (const product of plan.products()) {
     audited++;
     pulse();
     const variants = variantsFor(product.key);
@@ -157,7 +159,7 @@ export function auditPlan(
 // ---------------------------------------------------------------------------
 
 function indexDefinitions(
-  productTypes: ProductTypeImport[],
+  productTypes: Iterable<ProductTypeImport>,
 ): Map<string, Map<string, AttributeDefinition>> {
   const index = new Map<string, Map<string, AttributeDefinition>>();
   for (const pt of productTypes) {
@@ -176,7 +178,7 @@ function anyName(localized: Record<string, string> | undefined): string {
   return values.length > 0 ? values[0] : '';
 }
 
-function checkKeysAndSlugs(plan: MigrationPlan, diagnostics: Diagnostic[]): void {
+function checkKeysAndSlugs(plan: PlanReader, diagnostics: Diagnostic[]): void {
   const variantsByProduct = indexVariants(plan);
   // One namespace per resource type. A variant key is unique among variants
   // **across the whole Project**, but it is a separate namespace from product
@@ -361,15 +363,15 @@ function checkKeysAndSlugs(plan: MigrationPlan, diagnostics: Diagnostic[]): void
     }
   };
 
-  for (const pt of plan.productTypes) claimProductTypeKey(pt.key, `productType '${pt.key}'`);
+  for (const pt of plan.productTypes()) claimProductTypeKey(pt.key, `productType '${pt.key}'`);
 
-  for (const c of plan.categories) {
+  for (const c of plan.categories()) {
     const label = `category '${c.key}'${anyName(c.name) ? ` (${anyName(c.name)})` : ''}`;
     claimCategoryKey(c.key, label);
     claimSlug(categorySlugs, 'Category', label, c.slug);
   }
 
-  for (const p of plan.products) {
+  for (const p of plan.products()) {
     const label = `product '${p.key}'${anyName(p.name) ? ` (${anyName(p.name)})` : ''}`;
     claimProductKey(p.key, label);
     claimSlug(productSlugs, 'Product', label, p.slug);
@@ -424,18 +426,18 @@ function checkKeysAndSlugs(plan: MigrationPlan, diagnostics: Diagnostic[]): void
     }
   }
 
-  for (const category of plan.categories) {
+  for (const category of plan.categories()) {
     claimAssets(`category '${category.key}'`, (category as { assets?: Asset[] }).assets);
   }
 
   // Standalone Price keys are project-wide, not per product, so they share one
   // map across the plan, separate from every other resource type's.
-  for (const price of plan.standalonePrices) {
+  for (const price of plan.standalonePrices()) {
     claimStandalonePriceKey(price.key, `standalone price '${price.key}' (sku '${price.sku}')`);
   }
 }
 
-function checkOrderHints(categories: CategoryImport[], diagnostics: Diagnostic[]): void {
+function checkOrderHints(categories: Iterable<CategoryImport>, diagnostics: Diagnostic[]): void {
   for (const c of categories) {
     // Optional on CategoryImport: the API assigns one when omitted. The
     // pipeline always sets it, so an absent hint means something upstream
@@ -473,11 +475,11 @@ function checkOrderHints(categories: CategoryImport[], diagnostics: Diagnostic[]
   }
 }
 
-function checkReferences(plan: MigrationPlan, diagnostics: Diagnostic[]): void {
-  const categoryKeys = new Set(plan.categories.map((c) => c.key));
-  const productTypeKeys = new Set(plan.productTypes.map((p) => p.key));
+function checkReferences(plan: PlanReader, diagnostics: Diagnostic[]): void {
+  const categoryKeys = setOf(plan.categories(), (c) => c.key);
+  const productTypeKeys = setOf(plan.productTypes(), (p) => p.key);
 
-  for (const c of plan.categories) {
+  for (const c of plan.categories()) {
     if (c.parent && !categoryKeys.has(c.parent.key)) {
       diagnostics.push({
         severity: 'error',
@@ -494,9 +496,9 @@ function checkReferences(plan: MigrationPlan, diagnostics: Diagnostic[]): void {
   // it" means "the plan declares it": `load` creates it if absent. A reference
   // outside that list is one only the project can satisfy, and nothing has
   // checked that it does.
-  const taxCategoryKeys = new Set((plan.prerequisites?.taxCategories ?? []).map((t) => t.key));
+  const taxCategoryKeys = new Set((plan.meta().prerequisites.taxCategories ?? []).map((t) => t.key));
 
-  for (const p of plan.products) {
+  for (const p of plan.products()) {
     if (p.taxCategory && !taxCategoryKeys.has(p.taxCategory.key)) {
       diagnostics.push({
         severity: 'error',
@@ -1077,7 +1079,7 @@ function windowsOverlap(a: Validity, b: Validity): boolean {
  * prevent, so every half of the disagreement is an error.
  */
 function checkPriceModeConsistency(
-  plan: MigrationPlan,
+  plan: PlanReader,
   config: PipelineConfig,
   diagnostics: Diagnostic[],
 ): void {
@@ -1086,32 +1088,40 @@ function checkPriceModeConsistency(
   // Modular variants cannot carry embedded prices at all, so this is always
   // empty there — which is the point: the check still has to run, because a
   // Classic plan audited against a standalone config must still be caught.
-  const embedded = plan.products.flatMap((p) =>
-    variantsOf(p).flatMap((v) => pricesOf(v).map(() => variantSku(v))),
-  );
+  let embeddedCount = 0;
+  let firstEmbedded: string | undefined;
+  for (const p of plan.products()) {
+    for (const v of variantsOf(p)) {
+      for (const _price of pricesOf(v)) {
+        embeddedCount++;
+        firstEmbedded ??= variantSku(v);
+      }
+    }
+  }
+  const standaloneCount = plan.meta().counts.standalonePrices;
 
-  if (standalone && embedded.length > 0) {
+  if (standalone && embeddedCount > 0) {
     diagnostics.push({
       severity: 'error',
       code: 'embedded-prices-in-standalone-mode',
       message:
-        `target.priceMode is 'standalone', but ${embedded.length} price(s) are embedded in ` +
-        `variant drafts (first: '${embedded[0]}'). They would import successfully and then ` +
+        `target.priceMode is 'standalone', but ${embeddedCount} price(s) are embedded in ` +
+        `variant drafts (first: '${firstEmbedded}'). They would import successfully and then ` +
         'never be read, because price selection follows the product\'s priceMode.',
     });
   }
 
-  if (!standalone && plan.standalonePrices.length > 0) {
+  if (!standalone && standaloneCount > 0) {
     diagnostics.push({
       severity: 'error',
       code: 'standalone-prices-in-embedded-mode',
       message:
-        `target.priceMode is 'embedded', but the plan carries ${plan.standalonePrices.length} ` +
+        `target.priceMode is 'embedded', but the plan carries ${standaloneCount} ` +
         'Standalone Price(s). They would be created as orphans that no product reads.',
     });
   }
 
-  if (standalone && plan.standalonePrices.length === 0 && embedded.length === 0) {
+  if (standalone && standaloneCount === 0 && embeddedCount === 0) {
     diagnostics.push({
       severity: 'warning',
       code: 'no-prices-planned',
@@ -1123,7 +1133,7 @@ function checkPriceModeConsistency(
   }
 
   const expected = standalone ? 'Standalone' : 'Embedded';
-  for (const product of plan.products) {
+  for (const product of plan.products()) {
     // Absent means Embedded, per the API default — so it is a real mismatch
     // under standalone pricing rather than a missing-field nit.
     const declared = product.priceMode ?? 'Embedded';
@@ -1154,11 +1164,11 @@ function checkPriceModeConsistency(
  * Standalone Prices per variant, against 100 embedded.
  */
 function checkStandalonePrices(
-  plan: MigrationPlan,
+  plan: PlanReader,
   config: PipelineConfig,
   diagnostics: Diagnostic[],
 ): void {
-  if (plan.standalonePrices.length === 0) return;
+  if (plan.meta().counts.standalonePrices === 0) return;
 
   const skus = new Set<string>();
   for (const variants of indexVariants(plan).values()) {
@@ -1169,7 +1179,7 @@ function checkStandalonePrices(
 
   const bySku = new Map<string, StandalonePriceImport[]>();
 
-  for (const price of plan.standalonePrices) {
+  for (const price of plan.standalonePrices()) {
     checkMoney(`Standalone price '${price.key}'`, price.value, config, diagnostics);
     checkTiers(`Standalone price '${price.key}'`, price, config, diagnostics);
 
@@ -1286,26 +1296,26 @@ function checkStandalonePrices(
  * Diagnostics name keys, never emails.
  */
 function checkCustomers(
-  plan: MigrationPlan,
+  plan: PlanReader,
   config: PipelineConfig,
   diagnostics: Diagnostic[],
 ): void {
-  const customers = plan.customers ?? [];
-  if (customers.length === 0) return;
+  const customerCount = plan.meta().counts.customers;
+  if (customerCount === 0) return;
 
   if (config.entities?.customers !== true) {
     diagnostics.push({
       severity: 'error',
       code: 'customers-not-in-scope',
       message:
-        `The plan holds ${customers.length} customer(s), and entities.customers is not true ` +
+        `The plan holds ${customerCount} customer(s), and entities.customers is not true ` +
         'in the config. Customers are personal data and load only with that sign-off. ' +
         'Re-run plan from a feed and config that agree.',
     });
   }
 
   const byEmail = new Map<string, { key: string; stores?: string[] }[]>();
-  for (const customer of customers) {
+  for (const customer of plan.customers()) {
     const raw = customer as unknown as Record<string, unknown>;
     if ('password' in raw) {
       diagnostics.push({
@@ -1418,28 +1428,28 @@ function checkCustomers(
  * `inventoryMode`, which decrements stock again, and `store`, which silently
  * filters the order.
  */
-function checkOrders(plan: MigrationPlan, config: PipelineConfig, diagnostics: Diagnostic[]): void {
-  const orders = plan.orders ?? [];
-  if (orders.length === 0) return;
+function checkOrders(plan: PlanReader, config: PipelineConfig, diagnostics: Diagnostic[]): void {
+  const orderCount = plan.meta().counts.orders;
+  if (orderCount === 0) return;
 
   if (config.entities?.orders !== true) {
     diagnostics.push({
       severity: 'error',
       code: 'orders-not-in-scope',
       message:
-        `The plan holds ${orders.length} order(s), and entities.orders is not true in the ` +
+        `The plan holds ${orderCount} order(s), and entities.orders is not true in the ` +
         'config. Orders load only with that sign-off. Re-run plan from a feed and config ' +
         'that agree.',
     });
   }
 
-  const customerKeys = new Set((plan.customers ?? []).map((c) => c.key));
-  const productKeys = new Set(plan.products.map((p) => p.key));
+  const customerKeys = setOf(plan.customers(), (c) => c.key);
+  const productKeys = setOf(plan.products(), (p) => p.key);
   const seen = new Set<string>();
   const fail = (code: string, message: string) =>
     diagnostics.push({ severity: 'error', code, message });
 
-  for (const order of orders) {
+  for (const order of plan.orders()) {
     const id = `Order '${order.orderNumber}'`;
     if (seen.has(order.orderNumber)) fail('order-number-duplicate', `${id} appears twice in the plan.`);
     seen.add(order.orderNumber);
@@ -1474,6 +1484,16 @@ function checkOrders(plan: MigrationPlan, config: PipelineConfig, diagnostics: D
       amounts.push(['taxedPrice.totalNet', order.taxedPrice.totalNet], ['taxedPrice.totalGross', order.taxedPrice.totalGross]);
       for (const portion of order.taxedPrice.taxPortions) amounts.push(['a tax portion', portion.amount]);
     }
+    const shippingInfo = order.shippingInfo;
+    if (shippingInfo) {
+      amounts.push(['shippingInfo.price', shippingInfo.price], ['shippingInfo.shippingRate.price', shippingInfo.shippingRate.price]);
+      if (shippingInfo.shippingMethod !== undefined) {
+        fail('order-shipping-method-referenced', `${id} references shipping method '${shippingInfo.shippingMethod.key}', which the plan does not create. The order would wait unresolved and expire; name the method with shippingMethodName instead.`);
+      }
+      if ((shippingInfo.deliveries ?? []).length > 0) {
+        fail('order-deliveries-set', `${id} carries deliveries. A delivery item names its line item by a platform-generated id that an import cannot set, so the platform would refuse them.`);
+      }
+    }
     for (const [what, m] of amounts) {
       if (m.currencyCode !== currency) {
         fail('order-currency-mixed', `${id}: ${what} is in ${m.currencyCode}, the total in ${currency}. An order has one currency.`);
@@ -1488,9 +1508,8 @@ function checkOrders(plan: MigrationPlan, config: PipelineConfig, diagnostics: D
   }
 }
 
-function checkInventory(plan: MigrationPlan, diagnostics: Diagnostic[]): void {
-  const entries = plan.inventory ?? [];
-  if (entries.length === 0) return;
+function checkInventory(plan: PlanReader, diagnostics: Diagnostic[]): void {
+  if (plan.meta().counts.inventory === 0) return;
 
   const skus = new Set<string>();
   for (const variants of indexVariants(plan).values()) {
@@ -1509,7 +1528,7 @@ function checkInventory(plan: MigrationPlan, diagnostics: Diagnostic[]): void {
   // would have accepted, which is the worse of the two errors a gate can make.
   const keys = new Map<string, string>();
 
-  for (const entry of entries) {
+  for (const entry of plan.inventory()) {
     if (!isValidKey(entry.key)) {
       diagnostics.push({
         severity: 'error',
@@ -1586,10 +1605,10 @@ function checkInventory(plan: MigrationPlan, diagnostics: Diagnostic[]): void {
  * older build, and a tax category the API refuses does not fail alone — every
  * product referencing it is held up behind it.
  */
-function checkTaxCategories(plan: MigrationPlan, diagnostics: Diagnostic[]): void {
+function checkTaxCategories(plan: PlanReader, diagnostics: Diagnostic[]): void {
   const keys = new Set<string>();
 
-  for (const category of plan.prerequisites?.taxCategories ?? []) {
+  for (const category of plan.meta().prerequisites.taxCategories ?? []) {
     if (keys.has(category.key)) {
       diagnostics.push({
         severity: 'error',
@@ -1715,13 +1734,13 @@ function checkAdvisory(
 }
 
 function checkUnpopulatedAttributes(
-  plan: MigrationPlan,
+  plan: PlanReader,
   definitions: Map<string, Map<string, AttributeDefinition>>,
   diagnostics: Diagnostic[],
 ): void {
   const variantsByProduct = indexVariants(plan);
   const used = new Map<string, Set<string>>();
-  for (const product of plan.products) {
+  for (const product of plan.products()) {
     const set = used.get(product.productType.key) ?? new Set<string>();
     for (const variant of variantsByProduct.get(product.key) ?? []) {
       for (const attribute of attributesOf(variant)) set.add(attributeName(attribute));
@@ -1745,25 +1764,28 @@ function checkUnpopulatedAttributes(
   }
 }
 
-function checkCategoryUsage(plan: MigrationPlan, diagnostics: Diagnostic[]): void {
+function checkCategoryUsage(plan: PlanReader, diagnostics: Diagnostic[]): void {
   const assigned = new Set<string>();
-  for (const product of plan.products) {
+  for (const product of plan.products()) {
     for (const category of categoriesOf(product)) assigned.add(category.key);
   }
   // A parent with children is a navigation node, not an empty leaf.
-  const parents = new Set(
-    plan.categories.filter((c) => c.parent).map((c) => c.parent!.key),
-  );
-  const empty = plan.categories.filter(
-    (c) => !assigned.has(c.key) && !parents.has(c.key),
-  );
-  if (empty.length > 0) {
+  const parents = new Set<string>();
+  for (const c of plan.categories()) if (c.parent) parents.add(c.parent.key);
+  let emptyCount = 0;
+  let firstEmpty: string | undefined;
+  for (const c of plan.categories()) {
+    if (assigned.has(c.key) || parents.has(c.key)) continue;
+    emptyCount++;
+    firstEmpty ??= c.key;
+  }
+  if (emptyCount > 0) {
     diagnostics.push({
       severity: 'warning',
       code: 'category-without-products',
       message:
-        `${empty.length} leaf category(ies) have no products and no children ` +
-        `(e.g. '${empty[0].key}'). They render as empty pages.`,
+        `${emptyCount} leaf category(ies) have no products and no children ` +
+        `(e.g. '${firstEmpty}'). They render as empty pages.`,
     });
   }
 }

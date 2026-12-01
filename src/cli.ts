@@ -31,6 +31,7 @@ import {
   variantsOf,
   type LoadStage,
 } from './model/plan.js';
+import { countOf, planReader } from './model/plan-io.js';
 import { MAX_VARIANTS_CLASSIC, requiredCatalogModel } from './model/limits.js';
 import { describeCredentials, loadCredentials, MissingCredentialsError } from './client/credentials.js';
 import { createClients } from './client/factory.js';
@@ -450,49 +451,53 @@ function runPlan(opts: Opts): number {
     return 0;
   }
 
-  // Counted through the index: a Modular plan keeps its variants beside the
+  // Read through the reader, like every stage after this one. Variants are
+  // counted through the index, because a Modular plan keeps them beside the
   // products rather than inside them.
-  const variantsByProduct = indexVariants(plan);
-  const allVariants = [...variantsByProduct.values()].flat();
-  const variants = allVariants.length;
-  const prices = allVariants.reduce((n, v) => n + pricesOf(v).length, 0);
+  const reader = planReader(plan);
+  const meta = reader.meta();
+  const variants = meta.embeddedVariants + meta.counts.variants;
+  let prices = 0;
+  for (const group of indexVariants(reader).values()) {
+    for (const v of group) prices += pricesOf(v).length;
+  }
 
   // An empty stage is skipped by the loader, so showing it in the stage list
   // would invite the question of why nothing happened there.
-  const populated = plan.loadOrder.filter((stage) => {
-    if (stage === 'standalone-price') return plan.standalonePrices.length > 0;
-    if (stage === 'variant') return plan.variants.length > 0;
-    if (stage === 'inventory') return (plan.inventory ?? []).length > 0;
-    if (stage === 'customer') return (plan.customers ?? []).length > 0;
-    if (stage === 'order') return (plan.orders ?? []).length > 0;
-    if (stage === 'tax-category') return (plan.prerequisites?.taxCategories ?? []).length > 0;
+  const populated = meta.loadOrder.filter((stage) => {
+    if (stage === 'standalone-price') return meta.counts.standalonePrices > 0;
+    if (stage === 'variant') return meta.counts.variants > 0;
+    if (stage === 'inventory') return meta.counts.inventory > 0;
+    if (stage === 'customer') return meta.counts.customers > 0;
+    if (stage === 'order') return meta.counts.orders > 0;
+    if (stage === 'tax-category') return (meta.prerequisites.taxCategories ?? []).length > 0;
     return true;
   });
 
   console.log(`Plan: ${populated.join(' → ')}`);
-  console.log(`  ${plan.productTypes.length} product type(s)`);
-  console.log(`  ${plan.categories.length} category(ies)`);
-  console.log(`  ${plan.products.length} product(s), ${variants} variant(s)`);
+  console.log(`  ${meta.counts.productTypes} product type(s)`);
+  console.log(`  ${meta.counts.categories} category(ies)`);
+  console.log(`  ${meta.counts.products} product(s), ${variants} variant(s)`);
   console.log(
-    plan.standalonePrices.length > 0
-      ? `  ${plan.standalonePrices.length} standalone price(s)`
+    meta.counts.standalonePrices > 0
+      ? `  ${meta.counts.standalonePrices} standalone price(s)`
       : `  ${prices} embedded price(s)`,
   );
-  if ((plan.inventory ?? []).length > 0) {
-    console.log(`  ${plan.inventory.length} inventory entry(ies)`);
+  if (meta.counts.inventory > 0) {
+    console.log(`  ${meta.counts.inventory} inventory entry(ies)`);
   }
-  if ((plan.customers ?? []).length > 0) {
-    console.log(`  ${plan.customers!.length} customer(s), ExternalAuth (plan.json holds personal data)`);
+  if (meta.counts.customers > 0) {
+    console.log(`  ${meta.counts.customers} customer(s), ExternalAuth (plan.json holds personal data)`);
   }
-  if ((plan.orders ?? []).length > 0) {
-    console.log(`  ${plan.orders!.length} order(s), numbers verbatim (plan.json holds personal data)`);
+  if (meta.counts.orders > 0) {
+    console.log(`  ${meta.counts.orders} order(s), numbers verbatim (plan.json holds personal data)`);
   }
-  const taxCategories = plan.prerequisites?.taxCategories ?? [];
+  const taxCategories = meta.prerequisites.taxCategories ?? [];
   if (taxCategories.length > 0) {
-    const taxed = plan.products.filter((p) => p.taxCategory !== undefined).length;
+    const taxed = countOf(reader.products(), (p) => p.taxCategory !== undefined);
     console.log(
       `  ${taxCategories.length} tax category(ies), set on ${taxed} of ` +
-        `${plan.products.length} product(s)`,
+        `${meta.counts.products} product(s)`,
     );
   }
   console.log('');
@@ -503,11 +508,11 @@ function runPlan(opts: Opts): number {
   }
   if (shown.some((x) => x.severity === 'warning')) console.log('');
 
-  const irreversible = plan.decisions.filter((d) => d.irreversible).length;
-  const lossy = plan.decisions.filter((d) => d.lossy).length;
-  const review = plan.decisions.filter((d) => d.review).length;
+  const irreversible = countOf(reader.decisions(), (d) => d.irreversible === true);
+  const lossy = countOf(reader.decisions(), (d) => d.lossy === true);
+  const review = countOf(reader.decisions(), (d) => d.review === true);
   console.log(
-    `${plan.decisions.length} decision(s): ${irreversible} irreversible, ${lossy} lossy, ` +
+    `${countOf(reader.decisions())} decision(s): ${irreversible} irreversible, ${lossy} lossy, ` +
       `${review} needing review`,
   );
   console.log(`  ${relative(process.cwd(), written.planPath)}`);
